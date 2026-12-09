@@ -124,6 +124,17 @@
 # install and stops.
 # Sessions are saved as JSON in $SESSION_DIR (~/.local/state/agent.sh/sessions).
 set -euo pipefail
+# Do not let allexport turn growing internal state into child environments.
+set +a
+# Bash preserves the export attribute when assigning an inherited variable.
+# These names are private agent state, not configuration passed to children.
+private_state() {
+  export -n MESSAGES TODOS TOOLS TOOL_NAMES TOOL_OUT SYSTEM BASE_SYSTEM \
+    SYSTEM_DEFAULT PLAN_DEFAULT PLAN_PROMPT EXPLORE_DEFAULT EXPLORE_PROMPT \
+    COMPACT_DEFAULT COMPACT_ASK PLUGIN_TOOLS_JSON AGENT_PROMPT \
+    TMP_KEEP_MSGS TMP_KEEP_TODOS FIRST_PROMPT input
+}
+private_state
 
 # Which settings came from the environment: a config file must not override an
 # explicit environment variable. ${VAR+x} also distinguishes unset from set
@@ -402,6 +413,8 @@ plugin_call() {
   local rc=0
   set +u
   "$@" || rc=$?
+  set +a
+  private_state
   set -u
   return "$rc"
 }
@@ -441,6 +454,8 @@ load_plugins() {
     set +u
     # shellcheck disable=SC1090  # plugin path is only known at run time
     if ! . "$f"; then plugin_warn "stopped with an error while loading"; fi
+    set +a
+    private_state
     set -u
   done <<<"$list"
   PLUGIN_CURRENT=""
@@ -2327,7 +2342,10 @@ save_session() {
   local f settings; f=$(session_file)
   (( ${TMP_ON:-0} )) && return 0       # a temporary session is never saved
   (( ${NOSAVE:-0} )) && return 0       # nor a run that may not replace one
-  settings=$(settings_json)
+  if ! settings=$(settings_json); then
+    echo "warning: could not build session settings; session was not saved" >&2
+    return 0
+  fi
   LAST_SETTINGS="$settings"
   [[ -d "$SESSION_DIR" ]] || mkdir -p "$SESSION_DIR" 2>/dev/null || true
   if ! jq -c --arg id "$SESSION_ID" --arg cwd "$PWD" \
@@ -2627,6 +2645,7 @@ session_path() {
 
 load_session() {
   local id msgs n
+  export -n msgs
   id=$(resolve_session "$1") || return 1
   # A session file that is not the shape we wrote (no "messages" array) must not
   # leave MESSAGES as "null"; refuse it instead. A missing system prompt is put
@@ -2693,6 +2712,9 @@ apply_mode "$MODE"
 # a single argv string is capped at 128 KiB on Linux.
 append() {
   local msg="$1" out=""
+  # Locals inherit the export attribute of names in the caller's environment.
+  # These can hold the entire history and must not go into jq's environment.
+  export -n msg out MESSAGES
   # A message we cannot add must not kill the session: warn and keep the history
   # that is already saved, so the next turn still has a valid conversation.
   if [[ -n "$msg" ]]; then
@@ -2900,6 +2922,7 @@ resp2chat() {
 # and is converted to chat chunks before it lands in $TMP/sse.
 request() {
   local msgs="$1" flags=" ${2:-} " attempt code body notools=0
+  export -n msgs body
   [[ -d "$TMP" ]] || mkdir -p "$TMP" 2>/dev/null || true
   if [[ "$PKIND" == copilot ]] && ! copilot_session; then
     # leave the reason where the reply would be, so the caller reports it
@@ -2967,6 +2990,7 @@ COMPACT_ASK=$(read_prompt COMPACTION.md "$COMPACT_DEFAULT")
 compact() {
   local when="${1:-}" parts msgs result summary count kept before after
   local folded
+  export -n parts msgs result summary folded
   INTERRUPTED=0            # a Ctrl-C that ended the previous turn is not ours
   count=$(jq '[.[] | select(.role != "system")] | length' <<<"$MESSAGES")
   if (( count == 0 )); then
@@ -4427,6 +4451,9 @@ ARG='(.function.arguments | if type == "string" then fromjson? else . end)'
 TURN_OK=1
 run_turn() {
   local result msg call id name cmd out n ncalls steps=0 args errtext blocked
+  # Inherited exported names would otherwise put model replies and tool data
+  # into every child's environment (and eventually exceed the exec limit).
+  export -n result msg call cmd out args errtext blocked
   TURN_OK=1
   while true; do
     INTERRUPTED=0
