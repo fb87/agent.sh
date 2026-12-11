@@ -127,6 +127,24 @@
 set -euo pipefail
 # Do not let allexport turn growing internal state into child environments.
 set +a
+# The names of the exported variables, one per line. compgen -e would be
+# shorter, but it is a loadable builtin of interactive bash: the non-interactive
+# bash that runs this file as a Nix package does not have it, and the calls
+# silently returned nothing there. Keep parser locals unexported: local would
+# otherwise inherit the export attribute from a same-named user variable.
+exported_names() {
+  local line attrs rest
+  export -n line attrs rest
+  while IFS= read -r line; do
+    case "$line" in
+      'declare -'*' '*) attrs=${line#declare -}; rest=${attrs#* }; attrs=${attrs%% *} ;;
+      'export '*) attrs=x; rest=${line#export } ;;
+      *) continue ;;
+    esac
+    [[ $attrs == *x* && $attrs != *f* && $rest == *=* ]] || continue
+    printf '%s\n' "${rest%%=*}"
+  done < <(export -p)
+}
 # Bash keeps the export attribute when it assigns a variable inherited from the
 # environment, and a local takes it from a same-named exported variable. Agent
 # state (the history, a file being edited) must not go into every child's
@@ -141,14 +159,16 @@ while IFS= read -r USER_ENV_NAME; do
     http_proxy|https_proxy|ftp_proxy|all_proxy|no_proxy) ;;
     [a-z]*) USER_ENV+=("$USER_ENV_NAME=${!USER_ENV_NAME}") ;;
   esac
-done < <(compgen -e)
+done < <(exported_names)
 unset USER_ENV_NAME
 # Run at startup and again after plugin code, which may export names or set -a.
 # It loops over the positional parameters: a local loop variable would itself
 # be one of the names it unexports.
 private_state() {
+  # Plugins may enable allexport; internal locals must not become exports.
+  set +a
   # shellcheck disable=SC2046  # variable names never contain spaces or globs
-  set -- $(compgen -e)
+  set -- $(exported_names)
   while (( $# )); do
     case "$1" in
       http_proxy|https_proxy|ftp_proxy|all_proxy|no_proxy) ;;
@@ -283,8 +303,8 @@ COPILOT_EDITOR="${COPILOT_EDITOR:-vscode/1.99.3}"
 COPILOT_PLUGIN="${COPILOT_PLUGIN:-copilot-chat/0.26.7}"
 CONFIG_LOADED=0
 
-VERSION="0.6.2"
-RELEASED="2026-11-26"
+VERSION="0.6.3"
+RELEASED="2026-12-11"
 AUTHOR="fb87"                                       # see LICENSE
 
 new_id() {
@@ -4176,6 +4196,7 @@ tool_write() {
 # edit {path, old, new, replace_all?}: replaces text that must match exactly
 tool_edit() {
   local path all content old new rest count
+  export -n path all content old new rest count
   path=$(jq -r '.path? // empty | strings' <<<"$1")
   all=$(jq -r '.replace_all? == true' <<<"$1")
   if [[ -z "$path" ]] ||
