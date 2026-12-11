@@ -126,13 +126,41 @@
 set -euo pipefail
 # Do not let allexport turn growing internal state into child environments.
 set +a
-# Bash preserves the export attribute when assigning an inherited variable.
-# These names are private agent state, not configuration passed to children.
+# Bash keeps the export attribute when it assigns a variable inherited from the
+# environment, and a local takes it from a same-named exported variable. Agent
+# state (the history, a file being edited) must not go into every child's
+# environment: past ~128 KiB each exec fails with "Argument list too long".
+# Every local here has a lower-case name, so inherited lower-case variables are
+# unexported, apart from the proxy settings curl reads. USER_ENV keeps them as
+# NAME=value: the commands the model runs and the explorers still get them.
+USER_ENV=()
+while IFS= read -r USER_ENV_NAME; do
+  case "$USER_ENV_NAME" in
+    http_proxy|https_proxy|ftp_proxy|all_proxy|no_proxy) ;;
+    [a-z]*) USER_ENV+=("$USER_ENV_NAME=${!USER_ENV_NAME}") ;;
+  esac
+done < <(compgen -e)
+unset USER_ENV_NAME
+# Run at startup and again after plugin code, which may export names or set -a.
+# It loops over the positional parameters: a local loop variable would itself
+# be one of the names it unexports.
 private_state() {
+  # shellcheck disable=SC2046  # variable names never contain spaces or globs
+  set -- $(compgen -e)
+  while (( $# )); do
+    case "$1" in
+      http_proxy|https_proxy|ftp_proxy|all_proxy|no_proxy) ;;
+      [a-z]*)
+        # shellcheck disable=SC2163  # unexport the variable named by $1
+        export -n "$1" ;;
+    esac
+    shift
+  done
+  # upper-case globals that hold agent state, not settings for children
   export -n MESSAGES TODOS TOOLS TOOL_NAMES TOOL_OUT SYSTEM BASE_SYSTEM \
     SYSTEM_DEFAULT PLAN_DEFAULT PLAN_PROMPT EXPLORE_DEFAULT EXPLORE_PROMPT \
     COMPACT_DEFAULT COMPACT_ASK PLUGIN_TOOLS_JSON AGENT_PROMPT \
-    TMP_KEEP_MSGS TMP_KEEP_TODOS FIRST_PROMPT input
+    TMP_KEEP_MSGS TMP_KEEP_TODOS FIRST_PROMPT FILLED LAST_SETTINGS CLIPPED VIS
 }
 private_state
 
@@ -2645,7 +2673,6 @@ session_path() {
 
 load_session() {
   local id msgs n
-  export -n msgs
   id=$(resolve_session "$1") || return 1
   # A session file that is not the shape we wrote (no "messages" array) must not
   # leave MESSAGES as "null"; refuse it instead. A missing system prompt is put
@@ -2712,9 +2739,6 @@ apply_mode "$MODE"
 # a single argv string is capped at 128 KiB on Linux.
 append() {
   local msg="$1" out=""
-  # Locals inherit the export attribute of names in the caller's environment.
-  # These can hold the entire history and must not go into jq's environment.
-  export -n msg out MESSAGES
   # A message we cannot add must not kill the session: warn and keep the history
   # that is already saved, so the next turn still has a valid conversation.
   if [[ -n "$msg" ]]; then
@@ -2922,7 +2946,6 @@ resp2chat() {
 # and is converted to chat chunks before it lands in $TMP/sse.
 request() {
   local msgs="$1" flags=" ${2:-} " attempt code body notools=0
-  export -n msgs body
   [[ -d "$TMP" ]] || mkdir -p "$TMP" 2>/dev/null || true
   if [[ "$PKIND" == copilot ]] && ! copilot_session; then
     # leave the reason where the reply would be, so the caller reports it
@@ -2990,7 +3013,6 @@ COMPACT_ASK=$(read_prompt COMPACTION.md "$COMPACT_DEFAULT")
 compact() {
   local when="${1:-}" parts msgs result summary count kept before after
   local folded
-  export -n parts msgs result summary folded
   INTERRUPTED=0            # a Ctrl-C that ended the previous turn is not ours
   count=$(jq '[.[] | select(.role != "system")] | length' <<<"$MESSAGES")
   if (( count == 0 )); then
@@ -3647,6 +3669,8 @@ run_tool_body() {
   fi
   tee "$TMP/out" <"$TMP/fifo" >&9 2>/dev/null 9>&- &
   tpid=$!
+  # the user's lower-case variables, unexported in the agent (see USER_ENV)
+  if (( ${#USER_ENV[@]} )); then run+=(env "${USER_ENV[@]}"); fi
   if [[ -n "$TIMEOUT_BIN" ]] && (( CMD_TIMEOUT > 0 )); then
     run+=("$TIMEOUT_BIN" -k 5 "$CMD_TIMEOUT")
   fi
@@ -4372,10 +4396,15 @@ sub_start() {
     export SESSION_DIR="$SUB_DIR/sessions" AGENT_HISTFILE=/dev/null
     export SHOW_REASONING=0
     if [[ -n "$PROMPT_DIR" ]]; then export PROMPT_DIR; fi
+    # Its commands get the user's lower-case variables too (see USER_ENV).
+    # Through env, not export: export would also overwrite the locals here.
+    local -a pre=()
+    if (( ${#USER_ENV[@]} )); then pre=(env "${USER_ENV[@]}"); fi
     if [[ -n "$TIMEOUT_BIN" ]] && (( SUB_TIMEOUT > 0 )); then
-      exec "$TIMEOUT_BIN" -k 5 "$SUB_TIMEOUT" "$SELF" -- "Task: $task"
+      exec "${pre[@]}" "$TIMEOUT_BIN" -k 5 "$SUB_TIMEOUT" "$SELF" -- \
+        "Task: $task"
     fi
-    exec "$SELF" -- "Task: $task"
+    exec "${pre[@]}" "$SELF" -- "Task: $task"
   ) </dev/null >"$SUB_DIR/$n.out" 2> >(tee "$SUB_DIR/$n.err" >&2) &
   SUB_PIDS[n]=$!
   SUB_T0[n]=$SECONDS
@@ -4451,9 +4480,6 @@ ARG='(.function.arguments | if type == "string" then fromjson? else . end)'
 TURN_OK=1
 run_turn() {
   local result msg call id name cmd out n ncalls steps=0 args errtext blocked
-  # Inherited exported names would otherwise put model replies and tool data
-  # into every child's environment (and eventually exceed the exec limit).
-  export -n result msg call cmd out args errtext blocked
   TURN_OK=1
   while true; do
     INTERRUPTED=0
