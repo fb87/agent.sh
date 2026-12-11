@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.3] - 2026-12-11
 
 ### Changed
 
@@ -15,8 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behave the same: one `http` function makes every request, keys still never
   appear on a command line (`xh` gets them in a private session file), and
   timeouts, redirects for the web tools and the `web_fetch` size limit work as
-  before. The Nix package and
-  dev shell now include `xh`.
+  before. The Nix package and dev shell now include `xh`.
 - The `/about` card is grouped into sections (model, session, workspace,
   tools, files, prompts, runtime) and fits in 80 columns: long values wrap
   under their column, paths break after a `/` and show the home directory as
@@ -37,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commands) no longer see them.
 - A session whose settings cannot be built is no longer fatal: a warning says
   it was not saved.
+- Startup and plugin cleanup now works with the non-interactive bash used by
+  the packaged Nix wrapper, where the loadable `compgen -e` builtin is absent;
+  exported variable names are read from `export -p` instead.
 
 ## [0.6.2] - 2026-11-26
 
@@ -382,7 +384,8 @@ OpenAI-compatible endpoint (OpenCode Go).
 - Model output is trusted as JSON only as far as the API guarantees it; a
   malformed stream aborts the turn rather than being repaired.
 
-[Unreleased]: https://github.com/fb87/agent.sh/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/fb87/agent.sh/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/fb87/agent.sh/releases/tag/v0.6.3
 [0.6.2]: https://github.com/fb87/agent.sh/releases/tag/v0.6.2
 [0.6.1]: https://github.com/fb87/agent.sh/releases/tag/v0.6.1
 [0.6.0]: https://github.com/fb87/agent.sh/releases/tag/v0.6.0
