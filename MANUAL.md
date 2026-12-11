@@ -1,9 +1,9 @@
 # agent.sh — user manual
 
 `agent.sh` is a coding agent in a single bash file. It needs `bash`, `jq` and
-`curl`, talks to endpoints that speak the OpenAI **Responses API** (OpenCode Go
-by default, with GitHub Copilot, OpenAI, OpenRouter and Ollama built in), and
-can read, edit and run things in the current directory after asking you.
+`xh` or `curl`, talks to endpoints that speak the OpenAI **Responses API**
+(OpenCode Go by default, with GitHub Copilot, OpenAI, OpenRouter and Ollama
+built in), and can read, edit and run things in the current directory after asking you.
 
 This manual documents the behaviour of `agent.sh` 0.6.2 exactly as the script
 implements it. The [README](README.md) is the short tour; where the two differ,
@@ -49,9 +49,16 @@ with no build step. At runtime it needs:
 | --- | --- |
 | `bash` | it is a bash script |
 | `jq` | builds request bodies and parses JSON/SSE |
-| `curl` | every HTTP request |
+| `xh`, else `curl` | every HTTP request |
 
-Both `jq` and `curl` are checked with `need` before anything else. If one is
+`jq` is checked with `need` before anything else. For HTTP, `xh` is used
+where it is installed and `curl` otherwise; `HTTP_CLIENT=xh` or
+`HTTP_CLIENT=curl` insists on one (`auto` is the default), and `/about` shows
+the one in use. All requests go through one function, `http`, with the same
+behaviour on both: an HTTP error status is a response (the caller reads the
+code), redirects are followed only for the web tools and only to http/https,
+and headers that carry a key are passed in a file, never on the command line.
+`curl` (or a forced `xh`) is checked with `need` as well. If a program is
 missing, `need` looks for a matching build in the Nix store
 (`/nix/store/*-PROG-[0-9]*/bin/PROG`, or `NIX_STORE_DIR` if set); if `nix` is
 available it builds `nixpkgs#PROG` and prepends the result to `PATH`, saying
@@ -112,7 +119,7 @@ A "turn" is one user message and everything the model does in response:
 
 ```
 run_turn
- └─ call_api            curl to <endpoint>/responses, streaming SSE
+ └─ call_api            xh or curl to <endpoint>/responses, streaming SSE
      └─ resp2chat       Responses events → chat-style chunks
          └─ show_stream prints text, and reasoning dimmed
  └─ assemble            rebuild the assistant message
@@ -143,8 +150,10 @@ explorers never ask questions or save sessions.
 
 - The key is read into a shell variable and then `unset` from the environment,
   so commands the model runs do not inherit `AGENT_API_KEY` or
-  `OPENAI_API_KEY`. `curl` reads it from a temporary header file, not from the
-  command line, so it does not show up in `ps`.
+  `OPENAI_API_KEY`. It goes to the HTTP client in a temporary file, not on the
+  command line, so it does not show up in `ps`: `curl` reads a header file
+  (`-H @file`) and `xh` a private session file (`--session-read-only`),
+  removed after the request.
 - `umask 077` makes new state files private; the user's original umask is
   restored for the commands the model runs and for files written with `write`.
 - Config, sessions and auth files are created with owner-only permissions.
@@ -175,8 +184,8 @@ want the packaged version or the NixOS module.
 install -Dm755 agent.sh ~/.local/bin/agent.sh
 ```
 
-That is all that is required: `bash`, `jq` and `curl` must be installed
-(`need` offers to fetch `jq`/`curl` from Nix when they are missing). The
+That is all that is required: `bash`, `jq` and `xh` or `curl` must be
+installed (`need` offers to fetch `jq`/`curl` from Nix when they are missing). The
 built-in prompts are used unless you override them in
 `~/.config/agent.sh/prompts/` (see [First run](#first-run)), so you do not need
 the `pro.mpts` tree. `./agent.sh -V` prints `agent.sh 0.6.2` when it starts.
@@ -199,7 +208,7 @@ ln -sf ~/.local/lib/agent.sh/agent.sh ~/.local/bin/agent.sh
 ### Nix flake
 
 If you use Nix, the flake installs the script together with its prompts and
-wraps it so `bash`, `curl` and `jq` are always on `PATH`:
+wraps it so `bash`, `jq`, `xh` and `curl` are always on `PATH`:
 
 ```sh
 nix run github:fb87/agent.sh          # run without installing
@@ -212,8 +221,8 @@ The flake exposes `packages.<system>.agent-sh` (and `default`),
 `aarch64-darwin`.
 
 The package installs the script as `$out/libexec/agent.sh` together with
-`pro.mpts/*.md` and `pro.mpts/commands/*.md`, and wraps it with `bash`, `curl`
-and `jq` on `PATH`. `nix flake check` builds the package, runs its
+`pro.mpts/*.md` and `pro.mpts/commands/*.md`, and wraps it with `bash`, `jq`,
+`xh` and `curl` on `PATH`. `nix flake check` builds the package, runs its
 `installCheckPhase` (`agent.sh -V` must print `agent.sh <version>`) and runs
 `shellcheck` in the dev shell.
 
@@ -394,6 +403,7 @@ Every variable below is read once at startup.
 | `READ_LINES` | `400` | lines `read` returns when no limit is given |
 | `WEB` | `1` | 0 removes `web_search` and `web_fetch` |
 | `WEB_TIMEOUT` | `30` | seconds one fetch or search may take |
+| `HTTP_CLIENT` | `auto` | `auto` = `xh` where it is installed, else `curl`; `xh` or `curl` = only that one |
 | `BRAVE_API_KEY` | — | use Brave for search |
 | `TAVILY_API_KEY` | — | use Tavily for search |
 | `SEARXNG_URL` | — | use a SearXNG server |
@@ -809,9 +819,9 @@ Results print as numbered title, URL and snippet. With no results:
 DuckDuckGo, "The keyless search may have refused the request; the user can set
 BRAVE_API_KEY, TAVILY_API_KEY or SEARXNG_URL."
 
-`web_fetch` accepts only `http`/`https`, asks `Fetch it?`, and runs
-`curl -sSL --max-time WEB_TIMEOUT --max-filesize 5000000 --proto '=http,https'
---proto-redir '=http,https' -A agent.sh/<version>`. HTML becomes text through
+`web_fetch` accepts only `http`/`https`, asks `Fetch it?`, and fetches the
+page with the HTTP client: redirects followed (http/https only), at most
+`WEB_TIMEOUT` seconds and 5,000,000 bytes, `User-Agent: agent.sh/<version>`. HTML becomes text through
 `w3m`, else `lynx`, else an `awk` filter. Non-text content is reported as
 "is not text (ctype, N bytes); not shown."; a non-2xx response is prefixed
 with `[HTTP code]`.
@@ -1162,7 +1172,7 @@ are refused with "In a temporary session: /tmp off first."
 | Input | Effect |
 | --- | --- |
 | `/help` | the command list, including plugin and prompt commands |
-| `/about` | the session card: version, author, config, provider, model, endpoint, key source, session, sessions dir, auto, mode, compaction, prompts, project doc, workspace, tools, CLI, plugins, search, explorers, runtime |
+| `/about` | the session card, within 80 columns: version, author; model, endpoint, key source; session, mode, auto, compaction; workspace, sandbox, project doc; tools, search, explorers, CLI, plugins; config, script; prompts; HTTP client, bash, jq |
 | `/model`, `/model info` | model, reasoning, thinking, temperature, context, endpoint |
 | `/model list` | the endpoint's chat models, current one marked |
 | `/model use <n\|id>` | switch model for this run |
@@ -1466,20 +1476,26 @@ build ~/work/agent.sh main* gpt-4.1 12k/50k auto tmp 3f2a91bc $
 
 ### /about
 
-The `/about` card is printed for every fresh session and on demand. It shows:
+The `/about` card is printed for every fresh session and on demand. It fits in
+80 columns: long values wrap under their column, paths break after a `/`, and
+paths in the home directory are shown with `~`. Under the version line
+(`agent.sh 0.6.2 — a coding agent in bash`) and the author, release date and
+licence, it has these sections:
 
-- `agent.sh 0.6.2 — a coding agent in bash`, author, release date, MIT;
-- the config file (and whether it was loaded);
-- provider, model, parameters (reasoning/thinking/temperature or "server
-  default"), endpoint, and the key source ("set (env OPENAI_API_KEY)");
-- the session id, the sessions directory;
-- `auto` ("ask first" / "run without asking"), mode, compaction ("automatic
-  above N bytes" or "only with /compact");
-- prompts (`SYSTEM.md from …`), the project doc, the workspace (and the
-  outside-workspace policy);
-- the tool names, the CLI line, the plugins, the search backend, the explorer
-  settings, the sandbox (its Landlock ABI, or why it is off) and `bash
-  <version>, jq <version>, curl <version>`.
+- **model**: provider, model, parameters (reasoning/thinking/temperature or
+  "default"), endpoint, and the key source ("set (env OPENAI_API_KEY)");
+- **session**: the session id, where sessions are saved, the mode, `auto`
+  ("ask first" / "run without asking") and compaction ("automatic above N
+  bytes" or "only with /compact");
+- **workspace**: its path, the outside-workspace policy, the sandbox (its
+  Landlock ABI, or why it is off) and the project doc;
+- **tools**: the enabled tools, the search backend, the explorer settings, the
+  CLI line and the plugins;
+- **files**: the config file (and whether it was loaded) and the script;
+- **prompts**: where the system, compaction, plan and explore prompts came
+  from ("built-in" or a file);
+- **runtime**: the HTTP client (`xh <version>`, or `curl <version>` with "xh
+  not found" or the `HTTP_CLIENT` that forced it), bash and jq.
 
 It is the fastest way to see why a setting is not doing what you expect.
 
@@ -1504,7 +1520,7 @@ Both keep their values in the session.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `agent.sh: 'jq' is required but was not found.` | install `jq`/`curl`, or install Nix so `need` can fetch them |
+| `agent.sh: 'jq' is required but was not found.` | install `jq` and `xh` or `curl`, or install Nix so `need` can fetch them |
 | `unknown provider "X"` | the name is not built in: add it under `providers` with a `url` |
 | `the url of provider "X" must end in /responses` | the endpoint does not speak the Responses API |
 | `not signed in to GitHub Copilot` | `agent.sh --login copilot` |
@@ -1534,7 +1550,7 @@ script itself. Everything the script reports goes to stderr.
 ## 17. Development
 
 ```sh
-nix develop          # bashInteractive, curl, jq, fzf, ripgrep, ast-grep, fd, shellcheck
+nix develop          # bashInteractive, xh, curl, jq, fzf, ripgrep, ast-grep, fd, shellcheck
 nix flake check      # build + shellcheck
 shellcheck agent.sh
 ```

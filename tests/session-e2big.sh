@@ -55,7 +55,8 @@ agent() {
   (cd "$tmp/work" && env PATH="$tmp/bin:$PATH" FIXTURE="$fixture" \
       AGENT_CONFIG_DIR="$tmp/config" AGENT_SYSTEM_CONFIG="$tmp/no-config" \
       SESSION_DIR="$tmp/state/$name" AGENT_HISTFILE="$tmp/state/history" \
-      PROVIDER=ollama SANDBOX=off AUTO_COMPACT=0 AGENT_PLUGINS=none \
+      HTTP_CLIENT=curl PROVIDER=ollama SANDBOX=off AUTO_COMPACT=0 \
+      AGENT_PLUGINS=none \
       "${vars[@]}" bash "$root/agent.sh" "$@" \
       >"$tmp/$name.out" 2>"$tmp/$name.err") ||
     fail "$name: agent.sh exited with an error" "$tmp/$name.err"

@@ -1,7 +1,7 @@
 # agent.sh
 
-A coding agent in a single bash file. One script, `jq` and `curl`; it talks to
-endpoints that speak the OpenAI Responses API — OpenCode Go by default, with
+A coding agent in a single bash file. One script, `jq` and `xh` (or `curl`); it
+talks to endpoints that speak the OpenAI Responses API — OpenCode Go by default, with
 GitHub Copilot, OpenAI, OpenRouter and Ollama built in — and can inspect, edit
 and run things in the current directory. Shell plugins can add commands, tools,
 providers and hooks.
@@ -32,12 +32,14 @@ It is a single bash file, so installing it is copying it onto your `PATH`:
 install -Dm755 agent.sh ~/.local/bin/agent.sh
 ```
 
-The script needs `bash`, `jq` and `curl`; if `jq` or `curl` is missing and Nix
-is installed, it is taken from the Nix store instead. The built-in prompts are
-used as they are; put overrides in `~/.config/agent.sh/prompts/` (see below).
+The script needs `bash`, `jq` and an HTTP client: `xh` where it is installed,
+`curl` otherwise (`HTTP_CLIENT` picks one; `/about` shows which is in use). If
+`jq` or `curl` is missing and Nix is installed, it is taken from the Nix store
+instead. The built-in prompts are used as they are; put overrides in
+`~/.config/agent.sh/prompts/` (see below).
 
 If you use Nix, the flake installs the script together with its prompts and
-puts `bash`, `jq` and `curl` on the wrapper's `PATH`:
+puts `bash`, `jq`, `xh` and `curl` on the wrapper's `PATH`:
 
 ```sh
 nix run github:fb87/agent.sh          # run without installing
@@ -132,6 +134,7 @@ variable (e.g. `OPENAI_API_KEY`), `MODEL`, `PROVIDER`, `URL`, `REASONING`,
 | `READ_LINES` | `400` | lines the `read` tool returns at most |
 | `WEB` | `1` | `0` removes `web_search` and `web_fetch` |
 | `WEB_TIMEOUT` | `30` | seconds one web call may take |
+| `HTTP_CLIENT` | `auto` | `xh` where it is installed, else `curl`; `xh` or `curl` forces one |
 | `SEARXNG_URL` | unset | SearXNG server for `web_search` |
 | `BRAVE_API_KEY` | unset | Brave Search key for `web_search` (tried first) |
 | `TAVILY_API_KEY` | unset | Tavily key for `web_search` (after Brave) |
@@ -475,7 +478,7 @@ question decides what it may try, the sandbox decides what it can do.
 ## Development
 
 ```sh
-nix develop        # bash, jq, curl, shellcheck
+nix develop        # bash, jq, xh, curl, shellcheck
 nix build          # ./result/bin/agent.sh
 nix flake check    # builds it and lints agent.sh with shellcheck
 ```

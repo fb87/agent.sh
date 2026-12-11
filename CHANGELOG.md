@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- HTTP requests go through `xh` where it is installed and through `curl`
+  otherwise; `HTTP_CLIENT=xh` or `HTTP_CLIENT=curl` insists on one, and
+  `/about` has an `http` line with the client in use and its version. Both
+  behave the same: one `http` function makes every request, keys still never
+  appear on a command line (`xh` gets them in a private session file), and
+  timeouts, redirects for the web tools and the `web_fetch` size limit work as
+  before. The Nix package and
+  dev shell now include `xh`.
+- The `/about` card is grouped into sections (model, session, workspace,
+  tools, files, prompts, runtime) and fits in 80 columns: long values wrap
+  under their column, paths break after a `/` and show the home directory as
+  `~`, each prompt has its own line, and the runtime section lists the HTTP
+  client, bash and jq on separate lines.
+
 ### Fixed
 
 - Long sessions and large files no longer make commands fail with "Argument
