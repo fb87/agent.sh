@@ -119,20 +119,50 @@
 # add paths (colon-separated). Its helper is a small C program compiled once
 # with cc, gcc or clang; without a compiler the sandbox is unavailable and
 # commands run as before. /about says whether it is on.
-# jq and curl are required. If one is missing and Nix is installed, it is used
-# from the Nix store (fetched if need be); otherwise agent.sh says what to
-# install and stops.
+# jq is required, and xh or curl: xh is used where it is installed, curl
+# otherwise (HTTP_CLIENT=xh or curl picks one). If jq or curl is missing and
+# Nix is installed, it is used from the Nix store (fetched if need be);
+# otherwise agent.sh says what to install and stops. /about shows the client.
 # Sessions are saved as JSON in $SESSION_DIR (~/.local/state/agent.sh/sessions).
 set -euo pipefail
 # Do not let allexport turn growing internal state into child environments.
 set +a
-# Bash preserves the export attribute when assigning an inherited variable.
-# These names are private agent state, not configuration passed to children.
+# Bash keeps the export attribute when it assigns a variable inherited from the
+# environment, and a local takes it from a same-named exported variable. Agent
+# state (the history, a file being edited) must not go into every child's
+# environment: past ~128 KiB each exec fails with "Argument list too long".
+# Every local here has a lower-case name, so inherited lower-case variables are
+# unexported, apart from the proxy settings xh and curl read. USER_ENV keeps
+# them as NAME=value: the commands the model runs and the explorers still get
+# them.
+USER_ENV=()
+while IFS= read -r USER_ENV_NAME; do
+  case "$USER_ENV_NAME" in
+    http_proxy|https_proxy|ftp_proxy|all_proxy|no_proxy) ;;
+    [a-z]*) USER_ENV+=("$USER_ENV_NAME=${!USER_ENV_NAME}") ;;
+  esac
+done < <(compgen -e)
+unset USER_ENV_NAME
+# Run at startup and again after plugin code, which may export names or set -a.
+# It loops over the positional parameters: a local loop variable would itself
+# be one of the names it unexports.
 private_state() {
+  # shellcheck disable=SC2046  # variable names never contain spaces or globs
+  set -- $(compgen -e)
+  while (( $# )); do
+    case "$1" in
+      http_proxy|https_proxy|ftp_proxy|all_proxy|no_proxy) ;;
+      [a-z]*)
+        # shellcheck disable=SC2163  # unexport the variable named by $1
+        export -n "$1" ;;
+    esac
+    shift
+  done
+  # upper-case globals that hold agent state, not settings for children
   export -n MESSAGES TODOS TOOLS TOOL_NAMES TOOL_OUT SYSTEM BASE_SYSTEM \
     SYSTEM_DEFAULT PLAN_DEFAULT PLAN_PROMPT EXPLORE_DEFAULT EXPLORE_PROMPT \
     COMPACT_DEFAULT COMPACT_ASK PLUGIN_TOOLS_JSON AGENT_PROMPT \
-    TMP_KEEP_MSGS TMP_KEEP_TODOS FIRST_PROMPT input
+    TMP_KEEP_MSGS TMP_KEEP_TODOS FIRST_PROMPT FILLED LAST_SETTINGS CLIPPED VIS
 }
 private_state
 
@@ -773,7 +803,166 @@ commit_provider() {
   if [[ -n "${TMP:-}" ]]; then rm -f "$TMP/auth"; fi
 }
 
-# Writes the header file curl reads (-H @file): the key goes there rather
+# ------------------------------------------------------------- http client
+
+# HTTP goes through xh where it is installed and through curl otherwise;
+# HTTP_CLIENT=xh or HTTP_CLIENT=curl insists on one. Every request is made by
+# http(), whose few curl-like options mean the same with either:
+#   -H 'Name: value'  a header        -H @FILE  headers from FILE, one a line
+#   -d                POST the body on stdin (otherwise GET)
+#   -o FILE           the body to FILE (otherwise to stdout, as it arrives)
+#   -D FILE           the status line and the headers to FILE
+#   -t SECS           give up after SECS in all
+#   -s SECS           give up when nothing arrives for SECS
+#   -L                follow redirects (http and https only)
+#   -m BYTES          refuse a body larger than BYTES
+# It fails, the reason on stderr, only when no response came (or -m was hit):
+# an HTTP error is a response. Secrets go in -H @FILE, never in argv, where ps
+# would show them: curl reads the file itself, xh gets the headers in a
+# private session file.
+HTTP_CLIENT="${HTTP_CLIENT:-auto}"
+HTTP_BIN=""                            # xh or curl, set by http_pick
+
+http_pick() {
+  case "$HTTP_CLIENT" in
+    auto) if command -v xh >/dev/null 2>&1; then HTTP_BIN=xh
+          else need curl; HTTP_BIN=curl; fi ;;
+    xh|curl) need "$HTTP_CLIENT"; HTTP_BIN="$HTTP_CLIENT" ;;
+    *) echo "agent.sh: HTTP_CLIENT must be auto, xh or curl" >&2; exit 2 ;;
+  esac
+}
+
+# "xh 0.26.3" or "curl 8.11.1", for /about
+http_version() {
+  local v
+  v=$("$HTTP_BIN" --version 2>/dev/null | head -n 1) || v=""
+  v=$(cut -d' ' -f1,2 <<<"$v")
+  printf '%s' "${v:-$HTTP_BIN}"
+  if [[ "$HTTP_CLIENT" != auto ]]; then
+    printf ' (HTTP_CLIENT=%s)' "$HTTP_CLIENT"
+  elif [[ "$HTTP_BIN" == curl ]]; then
+    printf ' (xh not found)'
+  fi
+}
+
+# The status code in a file http -D wrote; after redirects, the last one.
+http_code() { awk '/^HTTP\//{c = $2} END{print c}' "$1" 2>/dev/null; }
+
+# The value of header $2 in a file http -D wrote, from the last response
+# (curl keeps the headers of each redirect too).
+http_header() {
+  tr -d '\r' <"$1" 2>/dev/null |
+    awk -v n="$2" '/^HTTP\// { v = "" }
+                   index(tolower($0), tolower(n) ":") == 1 {
+                     v = substr($0, length(n) + 2); sub(/^[ \t]+/, "", v)
+                   } END{print v}'
+}
+
+http() {
+  local OPTIND opt url out="" dump="" total="" stall="" follow=0 post=0
+  local max="" rc=0
+  local -a hdrs=() hargs=()
+  while getopts 'H:do:D:t:s:Lm:' opt; do
+    case "$opt" in
+      H) hdrs+=("$OPTARG") ;;
+      d) post=1 ;;
+      o) out="$OPTARG" ;;
+      D) dump="$OPTARG" ;;
+      t) total="$OPTARG" ;;
+      s) stall="$OPTARG" ;;
+      L) follow=1 ;;
+      m) max="$OPTARG" ;;
+      *) return 2 ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+  url="$1"
+  if [[ -z "$HTTP_BIN" ]]; then http_pick; fi
+  if [[ "$HTTP_BIN" == curl ]]; then
+    hargs=(-sS --connect-timeout 30)
+    for opt in ${hdrs[@]+"${hdrs[@]}"}; do hargs+=(-H "$opt"); done
+    if (( post )); then hargs+=(--data-binary @-); fi
+    if [[ -n "$out" ]]; then hargs+=(-o "$out"); else hargs+=(-N); fi
+    if [[ -n "$dump" ]]; then hargs+=(-D "$dump"); fi
+    if [[ -n "$total" ]]; then hargs+=(--max-time "$total"); fi
+    if [[ -n "$stall" ]]; then
+      hargs+=(--speed-limit 1 --speed-time "$stall")
+    fi
+    if (( follow )); then
+      hargs+=(-L --proto '=http,https' --proto-redir '=http,https')
+    fi
+    if [[ -n "$max" ]]; then hargs+=(--max-filesize "$max"); fi
+    curl "${hargs[@]}" "$url"
+    return
+  fi
+  http_xh
+}
+
+# xh for http(), with its variables. xh prints the status line, the headers,
+# a blank line and the body; they are split into -D and -o (or stdout) here.
+# xh has no overall time limit: "timeout" gives one where it exists, and
+# --timeout (the longest wait for data) stands in for it otherwise.
+http_xh() {
+  local sess="" all="" n
+  local -a pre=()
+  hargs=(--pretty=none --no-check-status --print=hb)
+  if (( ${#hdrs[@]} )); then
+    sess=$(mktemp "${TMP:-${TMPDIR:-/tmp}}/xh.XXXXXX") || return 1
+    for opt in "${hdrs[@]}"; do
+      if [[ "$opt" == @* ]]; then cat "${opt#@}"; else printf '%s\n' "$opt"; fi
+    done | jq -Rn '
+      {__meta__: {about: "xh session file"},
+       auth: {type: null, raw_auth: null}, cookies: [],
+       headers: [inputs | sub("\r$"; "")
+                 | capture("^(?<name>[^:]+):[ \t]*(?<value>.*)$")]}' \
+      >"$sess" || { rm -f "$sess"; return 1; }
+    hargs+=("--session-read-only=$sess")
+  fi
+  if (( ! post )); then hargs+=(--ignore-stdin); fi
+  if [[ -z "$out" ]]; then hargs+=(--stream); fi
+  hargs+=(--timeout "${stall:-${total:-30}}")
+  if (( follow )); then hargs+=(--follow); fi
+  if [[ -n "$total" && -n "${TIMEOUT_BIN:-}" ]]; then
+    pre=("$TIMEOUT_BIN" "$total")
+  fi
+  hargs+=("$( (( post )) && echo POST || echo GET )" "$url")
+  if [[ -n "$dump" ]]; then : >"$dump"; fi
+  if [[ -z "$out" ]]; then
+    # a stream: the headers go to -D as they come, each body line on at once
+    ${pre[@]+"${pre[@]}"} xh "${hargs[@]}" |
+      awk -v h="${dump:-/dev/null}" '
+        body { print; fflush(); next }
+        /^\r?$/ { body = 1; close(h); next }
+        { print > h }' || rc=$?
+  else
+    all="$out.http"
+    if [[ -n "$max" ]]; then
+      # Past the limit (and room for the headers) the pipe closes and xh
+      # stops on SIGPIPE; the size check below turns that into the error.
+      ${pre[@]+"${pre[@]}"} xh "${hargs[@]}" |
+        head -c $(( max + 65536 )) >"$all" || rc=$?
+    else
+      ${pre[@]+"${pre[@]}"} xh "${hargs[@]}" >"$all" || rc=$?
+    fi
+    # the headers end at the first empty line; the body (binary or not) is
+    # the bytes after it
+    sed '/^\r\{0,1\}$/q' "$all" >"${dump:-$all.hdr}"
+    n=$(wc -c <"${dump:-$all.hdr}")
+    tail -c +$(( n + 1 )) "$all" >"$out"
+    rm -f "$all" "$all.hdr"
+    if [[ -n "$max" ]] && (( $(wc -c <"$out") > max || rc == 141 )); then
+      echo "xh: the response is larger than $max bytes" >&2
+      : >"$out"; rc=63
+    fi
+  fi
+  if [[ -n "$sess" ]]; then rm -f "$sess"; fi
+  if (( rc == 124 )) && (( ${#pre[@]} )); then
+    echo "xh: no complete response within $total seconds" >&2
+  fi
+  return "$rc"
+}
+
+# Writes the header file http reads (-H @file): the key goes there rather
 # than on the command line, where ps would show it.
 write_auth() {
   local tmp="$TMP/auth.$$"
@@ -812,10 +1001,12 @@ copilot_session() {
     printf 'Editor-Plugin-Version: %s\n' "$COPILOT_PLUGIN"
     printf 'User-Agent: GitHubCopilotChat/%s\n' "${COPILOT_PLUGIN#*/}"
   } >"$hdr" 2>/dev/null || true
-  code=$(curl -sS --connect-timeout 30 --max-time 60 -H @"$hdr" \
-    -o "$TMP/cp.json" -w '%{http_code}' "$COPILOT_TOKEN_URL" \
-    2>"$TMP/cp.err") || code=""
-  rm -f "$hdr"
+  code=""
+  if http -t 60 -H @"$hdr" -o "$TMP/cp.json" -D "$TMP/cp.resp" \
+       "$COPILOT_TOKEN_URL" 2>"$TMP/cp.err"; then
+    code=$(http_code "$TMP/cp.resp")
+  fi
+  rm -f "$hdr" "$TMP/cp.resp"
   case "$code" in
     2??) ;;
     401|403)
@@ -867,8 +1058,8 @@ copilot_login() {
                  -H "User-Agent: GitHubCopilotChat/${COPILOT_PLUGIN#*/}")
   body=$(jq -cn --arg id "$COPILOT_CLIENT_ID" \
            '{client_id: $id, scope: "read:user"}')
-  reply=$(curl -sS --connect-timeout 30 --max-time 60 "${hdrs[@]}" \
-    -d @- "$COPILOT_LOGIN_URL/login/device/code" 2>&1 <<<"$body") || {
+  reply=$(http -t 60 "${hdrs[@]}" -d \
+    "$COPILOT_LOGIN_URL/login/device/code" 2>&1 <<<"$body") || {
     printf 'agent.sh: cannot reach GitHub: %s\n' "$reply" >&2; return 1; }
   code=$(jq -r '.device_code // empty' <<<"$reply" 2>/dev/null) || code=""
   user_code=$(jq -r '.user_code // empty' <<<"$reply" 2>/dev/null) || true
@@ -898,8 +1089,8 @@ copilot_login() {
       printf 'agent.sh: sign-in cancelled\n' >&2; return 1
     fi
     # on stdin: the device code must not show in the process list
-    reply=$(curl -sS --connect-timeout 30 --max-time 60 "${hdrs[@]}" \
-      -d @- "$COPILOT_LOGIN_URL/login/oauth/access_token" \
+    reply=$(http -t 60 "${hdrs[@]}" -d \
+      "$COPILOT_LOGIN_URL/login/oauth/access_token" \
       2>/dev/null <<<"$body") || reply=""
     tok=$(jq -r '.access_token // empty' <<<"$reply" 2>/dev/null) || tok=""
     if [[ -n "$tok" ]]; then break; fi
@@ -1255,18 +1446,6 @@ read_prompt() {
   printf '%s' "$FILLED"
 }
 
-# Which prompts are in use, for /about
-prompt_notes() {
-  local f n=""
-  for f in SYSTEM.md COMPACTION.md PLAN.md EXPLORE.md; do
-    read_prompt "$f" '' >/dev/null
-    if [[ "$PROMPT_FROM" != built-in ]]; then
-      n+="${n:+; }$f from $PROMPT_FROM"
-    fi
-  done
-  if [[ -n "$n" ]]; then printf '%s' "$n"; else printf 'built-in'; fi
-}
-
 # Prints the 20 most recent saved sessions ($1 = "all" for every directory)
 # $1 with the home directory shown as ~, never shortened
 tilde_path() {
@@ -1449,14 +1628,13 @@ fetch_models() {
   ensure_tmp
   url=$(models_url)
   : >"$TMP/models"   # never resolve /model use against a stale list
-  code=$(curl -sS --connect-timeout 30 --max-time "$TIMEOUT" \
-    -D "$TMP/models.hdr" -o "$TMP/models.json" \
-    -H @"$TMP/auth" -H "Accept: application/json" "${url}" 2>"$TMP/curl.err" \
-    && awk '/^HTTP\//{c = $2} END{print c}' "$TMP/models.hdr") || code=""
+  code=$(http -t "$TIMEOUT" -D "$TMP/models.hdr" -o "$TMP/models.json" \
+    -H @"$TMP/auth" -H "Accept: application/json" "${url}" 2>"$TMP/http.err" \
+    && http_code "$TMP/models.hdr") || code=""
   if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
     printf 'agent.sh: cannot list models from %s%s\n' "$url" \
       "${code:+ (HTTP $code)}" >&2
-    [[ -s "$TMP/curl.err" ]] && sed 's/^/  /' "$TMP/curl.err" >&2
+    [[ -s "$TMP/http.err" ]] && sed 's/^/  /' "$TMP/http.err" >&2
     note=$(reply_note "$TMP/models.json") || note=""
     [[ -n "$note" ]] && printf '  the server said: %s\n' "$note" >&2
     return 1
@@ -1519,74 +1697,117 @@ model_use() {
   fi
 }
 
+# One /about row: label $1, value $2, wrapped to fit 80 columns. Lines break
+# at spaces; a word too long for a line (a path) breaks after a "/", else
+# anywhere. Continuation lines line up under the value.
+about_row() {
+  awk -v label="$1" -v width=80 '
+    BEGIN { pad = sprintf("%13s", ""); avail = width - 13 }
+    function put(s) {
+      printf "%s%s\n", (first ? sprintf("  %-10s ", label) : pad), s
+      first = 0
+    }
+    { first = 1; line = ""; n = split($0, w, " ")
+      for (i = 1; i <= n; i++) {
+        word = w[i]
+        if (line != "" && length(line) + 1 + length(word) <= avail) {
+          line = line " " word; continue
+        }
+        if (line != "") { put(line); line = "" }
+        while (length(word) > avail) {
+          cut = avail
+          for (j = avail; j > avail / 2; j--)
+            if (substr(word, j, 1) == "/") { cut = j; break }
+          put(substr(word, 1, cut)); word = substr(word, cut + 1)
+        }
+        line = word
+      }
+      if (line != "" || first) put(line)
+    }' <<<"$2"
+}
+
 # Version and environment details (REPL: /about, CLI: -V or --version)
 about() {
-  local jq_ver curl_ver run cfg_note="" f plugins=""
-  jq_ver=$(jq --version 2>/dev/null); jq_ver=${jq_ver/jq-/jq }
-  curl_ver=$(curl --version 2>/dev/null | head -1 | cut -d' ' -f1,2)
+  local jq_ver run cfg_note="" f plugins="" search
+  jq_ver=$(jq --version 2>/dev/null); jq_ver=${jq_ver#jq-}
   if [[ "$AUTO" == 1 ]]; then run="run without asking"; else run="ask first"; fi
   if (( CONFIG_LOADED )); then cfg_note=" (loaded)"; fi
   printf 'agent.sh %s — a coding agent in bash\n' "$VERSION"
-  printf '  %-9s %s\n' author "$AUTHOR"
-  printf '  %-9s %s\n' released "$RELEASED"
-  printf '  %-9s MIT (see LICENSE)\n' license
-  printf '  %-9s %s\n' config "$CONFIG_FILE$cfg_note"
-  printf '  %-9s %s\n' provider "$PROVIDER"
-  printf '  %-9s %s\n' model "$MODEL"
-  printf '  %-9s reasoning %s, thinking %s, temperature %s\n' params \
-    "${REASONING:-default}" "${THINKING:-default}" \
-    "${TEMPERATURE:-default}"
-  printf '  %-9s %s\n' endpoint "$URL"
-  printf '  %-9s set (%s)\n' api-key "${API_KEY_SOURCE:-unknown}"
-  printf '  %-9s %s\n' session "$SESSION_ID"
-  printf '  %-9s %s\n' sessions "$SESSION_DIR"
-  printf '  %-9s %s\n' auto "$run"
+  printf '%s · released %s · MIT (see LICENSE)\n' "$AUTHOR" "$RELEASED"
+
+  printf '\nmodel\n'
+  about_row provider "$PROVIDER"
+  about_row model "$MODEL"
+  about_row params "reasoning ${REASONING:-default}, thinking\
+ ${THINKING:-default}, temperature ${TEMPERATURE:-default}"
+  about_row endpoint "$URL"
+  about_row api-key "set (${API_KEY_SOURCE:-unknown})"
+
+  printf '\nsession\n'
+  about_row id "$SESSION_ID"
+  about_row saved-in "$(tilde_path "$SESSION_DIR")"
   if [[ "$MODE" == plan ]]; then
-    printf '  %-9s %s\n' mode 'plan (read-only commands, no edits)'
+    about_row mode 'plan (read-only commands, no edits)'
   else
-    printf '  %-9s %s\n' mode 'build (edits and commands allowed)'
+    about_row mode 'build (edits and commands allowed)'
   fi
-  if (( AUTO_COMPACT )); then
-    if (( CONTEXT > 0 )); then
-      printf '  %-9s automatic above %s bytes (%s tokens)\n' compact \
-        "$COMPACT_AT" "$(( COMPACT_AT / 4 ))"
-    else
-      printf '  %-9s automatic above %s bytes\n' compact "$COMPACT_AT"
+  about_row auto "$run"
+  if (( ! AUTO_COMPACT )); then
+    about_row compact 'only with /compact'
+  elif (( CONTEXT > 0 )); then
+    about_row compact "automatic above $COMPACT_AT bytes\
+ ($(( COMPACT_AT / 4 )) tokens)"
+  else
+    about_row compact "automatic above $COMPACT_AT bytes"
+  fi
+
+  printf '\nworkspace\n'
+  about_row path "$(tilde_path "${WORKSPACE:-$PWD}")"
+  about_row outside "$OUTSIDE"
+  about_row sandbox "$(sandbox_summary)"
+  about_row project "${PROJECT_DOC_USED:-no AGENTS.md here}"
+
+  printf '\ntools\n'
+  about_row enabled "$TOOL_NAMES"
+  if (( WEB )); then
+    if [[ -n "$BRAVE_KEY" ]]; then search=Brave
+    elif [[ -n "$TAVILY_KEY" ]]; then search=Tavily
+    elif [[ -n "$SEARXNG_URL" ]]; then search="$SEARXNG_URL"
+    else search='DuckDuckGo (no key; may refuse requests)'
     fi
-  else
-    printf '  %-9s only with /compact\n' compact
+    about_row search "$search"
   fi
-  printf '  %-9s %s\n' prompts "$(prompt_notes)"
-  printf '  %-9s %s\n' project "${PROJECT_DOC_USED:-no AGENTS.md here}"
-  printf '  %-9s %s (outside it: %s)\n' workspace "${WORKSPACE:-$PWD}" \
-    "$OUTSIDE"
-  printf '  %-9s %s\n' tools "$TOOL_NAMES"
-  printf '  %-9s %s\n' sandbox "$(sandbox_summary)"
+  if (( SUBAGENTS )); then
+    about_row explorers "on, up to $SUB_MAX in parallel"
+  else
+    about_row explorers off
+  fi
   if [[ -n "$CLI_FOUND" ]]; then
-    printf '  %-9s %s%s\n' cli "$CLI_FOUND" \
-      "$( [[ "$CLI_HINTS" == 0 ]] && echo ' (not suggested: CLI_HINTS=0)')"
+    about_row cli "$CLI_FOUND$( [[ "$CLI_HINTS" == 0 ]] &&
+      echo ' (not suggested: CLI_HINTS=0)')"
   fi
   if [[ -n "$PLUGIN_FILES" ]]; then
     while IFS= read -r f; do
       [[ -n "$f" ]] && plugins+="${f##*/} "
     done <<<"$PLUGIN_FILES"
-    printf '  %-9s %s\n' plugins "$plugins"
+    about_row plugins "$plugins"
   fi
-  if (( WEB )); then
-    if [[ -n "$BRAVE_KEY" ]]; then printf '  %-9s Brave\n' search
-    elif [[ -n "$TAVILY_KEY" ]]; then printf '  %-9s Tavily\n' search
-    elif [[ -n "$SEARXNG_URL" ]]; then printf '  %-9s %s\n' search "$SEARXNG_URL"
-    else printf '  %-9s DuckDuckGo (no key; may refuse requests)\n' search
-    fi
-  fi
-  if (( SUBAGENTS )); then
-    printf '  %-9s explore tool on, up to %s in parallel\n' explorers "$SUB_MAX"
-  else
-    printf '  %-9s off\n' explorers
-  fi
-  printf '  %-9s %s, %s, %s\n' runtime \
-    "bash $BASH_VERSION" "$jq_ver" "$curl_ver"
-  printf '  %-9s %s\n' script "$0"
+
+  printf '\nfiles\n'
+  about_row config "$(tilde_path "$CONFIG_FILE")$cfg_note"
+  about_row script "$(tilde_path "$0")"
+
+  printf '\nprompts\n'
+  for f in SYSTEM COMPACTION PLAN EXPLORE; do
+    read_prompt "$f.md" '' >/dev/null
+    if [[ "$PROMPT_FROM" == built-in ]]; then about_row "${f,,}" built-in
+    else about_row "${f,,}" "$(tilde_path "$PROMPT_FROM")"; fi
+  done
+
+  printf '\nruntime\n'
+  about_row http "$(http_version)"
+  about_row bash "$BASH_VERSION"
+  about_row jq "$jq_ver"
 }
 
 RESUME=""
@@ -1687,7 +1908,7 @@ need() {
   exit 1
 }
 need jq
-need curl
+http_pick
 
 if (( LIST )); then list_sessions "${1:-}"; exit 0; fi
 FIRST_PROMPT="$*"
@@ -2126,11 +2347,11 @@ sandbox_rules() {
   if [[ "$SANDBOX_NET" == 0 ]]; then SANDBOX_ARGS+=(-n); fi
 }
 
-# One line on what the sandbox allows, for /about and the system prompt
+# One line on what the sandbox allows, for /about (under the workspace path)
 sandbox_summary() {
   if [[ -z "$SANDBOX_BIN" ]]; then printf '%s' "$SANDBOX_WHY"; return 0; fi
-  printf 'landlock (ABI %s): writes only in %s and $TMPDIR' \
-    "$SANDBOX_ABI" "$(tilde_path "$WORKSPACE")"
+  printf 'landlock (ABI %s): writes only in the workspace and $TMPDIR' \
+    "$SANDBOX_ABI"
   if [[ "$SANDBOX_NET" == 0 ]]; then printf ', no network'; fi
 }
 
@@ -2295,8 +2516,9 @@ trap 'exit 129' HUP        # terminal closed: leave through on_exit
 if (( SUB )); then trap 'exit 143' TERM; fi
 
 # Puts back the scratch directory and the key file if a command removed them.
-# The key goes to curl in a file: on the command line any user could read it
-# with ps. printf is a builtin, so it does not show up there either.
+# The key goes to the HTTP client in a file: on the command line any user
+# could read it with ps. printf is a builtin, so it does not show up there
+# either.
 ensure_tmp() {
   [[ -d "$TMP" ]] || mkdir -p "$TMP" 2>/dev/null || true
   [[ -s "$TMP/auth" ]] || write_auth
@@ -2317,7 +2539,8 @@ if command -v setsid >/dev/null 2>&1 && setsid true >/dev/null 2>&1; then
 fi
 [[ "$CMD_TIMEOUT" =~ ^(0|[1-9][0-9]*)$ ]] ||
   { echo "agent.sh: CMD_TIMEOUT must be a whole number of seconds" >&2; exit 2; }
-# Ctrl-C kills the foreground child (curl / the command) but not the agent
+# Ctrl-C kills the foreground child (the HTTP client or the command) but not
+# the agent
 INTERRUPTED=0
 trap 'INTERRUPTED=1' INT
 
@@ -2645,7 +2868,6 @@ session_path() {
 
 load_session() {
   local id msgs n
-  export -n msgs
   id=$(resolve_session "$1") || return 1
   # A session file that is not the shape we wrote (no "messages" array) must not
   # leave MESSAGES as "null"; refuse it instead. A missing system prompt is put
@@ -2712,9 +2934,6 @@ apply_mode "$MODE"
 # a single argv string is capped at 128 KiB on Linux.
 append() {
   local msg="$1" out=""
-  # Locals inherit the export attribute of names in the caller's environment.
-  # These can hold the entire history and must not go into jq's environment.
-  export -n msg out MESSAGES
   # A message we cannot add must not kill the session: warn and keep the history
   # that is already saved, so the next turn still has a valid conversation.
   if [[ -n "$msg" ]]; then
@@ -2813,13 +3032,12 @@ http_post() {
   if [[ "$PKIND" == opencode ]]; then
     PKIND_HDR=(-H "x-opencode-session: $SESSION_ID")
   fi
-  curl -sSN --connect-timeout 30 --speed-limit 1 --speed-time "$TIMEOUT" \
-    -D "$TMP/hdr" "$1" \
+  http -s "$TIMEOUT" -D "$TMP/hdr" -d \
     -H @"$TMP/auth" \
     -H "Content-Type: application/json" \
     -H "Accept: text/event-stream" \
     ${PKIND_HDR[@]+"${PKIND_HDR[@]}"} \
-    -d @-
+    "$1"
 }
 
 # The request body for the /responses API: $1 is 1 for no tools, $2 a chat
@@ -2922,7 +3140,6 @@ resp2chat() {
 # and is converted to chat chunks before it lands in $TMP/sse.
 request() {
   local msgs="$1" flags=" ${2:-} " attempt code body notools=0
-  export -n msgs body
   [[ -d "$TMP" ]] || mkdir -p "$TMP" 2>/dev/null || true
   if [[ "$PKIND" == copilot ]] && ! copilot_session; then
     # leave the reason where the reply would be, so the caller reports it
@@ -2954,7 +3171,7 @@ request() {
         | tee "$TMP/sse" | show_stream || true
     fi
     (( INTERRUPTED )) && return 0
-    code=$(awk '/^HTTP\//{c = $2} END{print c}' "$TMP/hdr")
+    code=$(http_code "$TMP/hdr")
     if [[ -s "$TMP/sse" && ! "$code" =~ ^(408|429|5[0-9][0-9])$ ]]; then
       break
     fi
@@ -2990,7 +3207,6 @@ COMPACT_ASK=$(read_prompt COMPACTION.md "$COMPACT_DEFAULT")
 compact() {
   local when="${1:-}" parts msgs result summary count kept before after
   local folded
-  export -n parts msgs result summary folded
   INTERRUPTED=0            # a Ctrl-C that ended the previous turn is not ours
   count=$(jq '[.[] | select(.role != "system")] | length' <<<"$MESSAGES")
   if (( count == 0 )); then
@@ -3647,6 +3863,8 @@ run_tool_body() {
   fi
   tee "$TMP/out" <"$TMP/fifo" >&9 2>/dev/null 9>&- &
   tpid=$!
+  # the user's lower-case variables, unexported in the agent (see USER_ENV)
+  if (( ${#USER_ENV[@]} )); then run+=(env "${USER_ENV[@]}"); fi
   if [[ -n "$TIMEOUT_BIN" ]] && (( CMD_TIMEOUT > 0 )); then
     run+=("$TIMEOUT_BIN" -k 5 "$CMD_TIMEOUT")
   fi
@@ -4080,7 +4298,7 @@ html_to_text() {
 
 # web_fetch {url}: the page as text
 tool_web_fetch() {
-  local url meta code ctype
+  local url code ctype
   url=$(jq -r '.url? // empty | strings' <<<"$1")
   if [[ ! "$url" =~ ^https?://[^[:space:]]+$ ]]; then
     TOOL_OUT='Error: invalid tool arguments; expected JSON like'
@@ -4091,14 +4309,13 @@ tool_web_fetch() {
   confirm "Fetch it?" "to fetch this page" \
     "run with -y to approve up front" || return 0
   : >"$TMP/web.body"
-  meta=$(curl -sSL --max-time "$WEB_TIMEOUT" --max-filesize 5000000 \
-           --proto '=http,https' --proto-redir '=http,https' \
-           -A "agent.sh/$VERSION" -o "$TMP/web.body" \
-           -w '%{http_code} %{content_type}' "$url" 2>"$TMP/web.err") || {
+  http -L -t "$WEB_TIMEOUT" -m 5000000 -H "User-Agent: agent.sh/$VERSION" \
+    -o "$TMP/web.body" -D "$TMP/web.resp" "$url" 2>"$TMP/web.err" || {
     TOOL_OUT="Error: could not fetch $url: $(head -c 300 "$TMP/web.err")"
     return 0
   }
-  code=${meta%% *}; ctype=${meta#* }
+  code=$(http_code "$TMP/web.resp"); ctype=$(http_header "$TMP/web.resp" \
+    Content-Type)
   case "$ctype" in
     *html*|"")
       html_to_text "$TMP/web.body" 2>/dev/null | cat -s >"$TMP/web.txt" ;;
@@ -4170,7 +4387,7 @@ tool_web_search() {
   if [[ -n "$BRAVE_KEY" ]]; then
     via="Brave"
     printf 'X-Subscription-Token: %s\n' "$BRAVE_KEY" >"$TMP/web.hdr"
-    curl -sS --max-time "$WEB_TIMEOUT" -H @"$TMP/web.hdr" \
+    http -t "$WEB_TIMEOUT" -H @"$TMP/web.hdr" \
       -H 'Accept: application/json' -o "$TMP/web.body" \
       "$BRAVE_URL?q=$q&count=$count" 2>"$TMP/web.err" || true
     rows=$(jq -r '.web.results[]? | [.title, .url, (.description // "")]
@@ -4181,23 +4398,23 @@ tool_web_search() {
     printf 'Authorization: Bearer %s\n' "$TAVILY_KEY" >"$TMP/web.hdr"
     jq -cn --arg q "$query" --argjson n "$count" \
       '{query: $q, max_results: $n}' |
-      curl -sS --max-time "$WEB_TIMEOUT" -H @"$TMP/web.hdr" \
-        -H 'Content-Type: application/json' -o "$TMP/web.body" -d @- \
+      http -t "$WEB_TIMEOUT" -H @"$TMP/web.hdr" \
+        -H 'Content-Type: application/json' -o "$TMP/web.body" -d \
         "$TAVILY_URL" 2>"$TMP/web.err" || true
     rows=$(jq -r '.results[]? | [.title, .url, (.content // "")]
                   | map(gsub("\\s+"; " ")) | @tsv' \
              "$TMP/web.body" 2>/dev/null) || rows=""
   elif [[ -n "$SEARXNG_URL" ]]; then
     via="SearXNG"
-    curl -sS --max-time "$WEB_TIMEOUT" -o "$TMP/web.body" \
+    http -t "$WEB_TIMEOUT" -o "$TMP/web.body" \
       "${SEARXNG_URL%/}/search?q=$q&format=json" 2>"$TMP/web.err" || true
     rows=$(jq -r '.results[]? | [.title, .url, (.content // "")]
                   | map(gsub("\\s+"; " ")) | @tsv' \
              "$TMP/web.body" 2>/dev/null) || rows=""
   else
     via="DuckDuckGo"
-    curl -sSL --max-time "$WEB_TIMEOUT" -o "$TMP/web.body" \
-      -A 'Mozilla/5.0 (X11; Linux x86_64) agent.sh' \
+    http -L -t "$WEB_TIMEOUT" -o "$TMP/web.body" \
+      -H 'User-Agent: Mozilla/5.0 (X11; Linux x86_64) agent.sh' \
       "$DDG_URL?q=$q" 2>"$TMP/web.err" || true
     rows=$(ddg_parse "$TMP/web.body" 2>/dev/null) || rows=""
   fi
@@ -4372,10 +4589,15 @@ sub_start() {
     export SESSION_DIR="$SUB_DIR/sessions" AGENT_HISTFILE=/dev/null
     export SHOW_REASONING=0
     if [[ -n "$PROMPT_DIR" ]]; then export PROMPT_DIR; fi
+    # Its commands get the user's lower-case variables too (see USER_ENV).
+    # Through env, not export: export would also overwrite the locals here.
+    local -a pre=()
+    if (( ${#USER_ENV[@]} )); then pre=(env "${USER_ENV[@]}"); fi
     if [[ -n "$TIMEOUT_BIN" ]] && (( SUB_TIMEOUT > 0 )); then
-      exec "$TIMEOUT_BIN" -k 5 "$SUB_TIMEOUT" "$SELF" -- "Task: $task"
+      exec "${pre[@]}" "$TIMEOUT_BIN" -k 5 "$SUB_TIMEOUT" "$SELF" -- \
+        "Task: $task"
     fi
-    exec "$SELF" -- "Task: $task"
+    exec "${pre[@]}" "$SELF" -- "Task: $task"
   ) </dev/null >"$SUB_DIR/$n.out" 2> >(tee "$SUB_DIR/$n.err" >&2) &
   SUB_PIDS[n]=$!
   SUB_T0[n]=$SECONDS
@@ -4451,9 +4673,6 @@ ARG='(.function.arguments | if type == "string" then fromjson? else . end)'
 TURN_OK=1
 run_turn() {
   local result msg call id name cmd out n ncalls steps=0 args errtext blocked
-  # Inherited exported names would otherwise put model replies and tool data
-  # into every child's environment (and eventually exceed the exec limit).
-  export -n result msg call cmd out args errtext blocked
   TURN_OK=1
   while true; do
     INTERRUPTED=0

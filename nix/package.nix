@@ -4,6 +4,7 @@
   makeWrapper,
   bash,
   curl,
+  xh,
   jq,
 }:
 
@@ -13,6 +14,7 @@ let
   version = lib.removeSuffix "\"" (lib.removePrefix "VERSION=\"" versionLine);
   runtimePath = lib.makeBinPath [
     bash
+    xh
     curl
     jq
   ];

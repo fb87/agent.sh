@@ -5,6 +5,39 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- HTTP requests go through `xh` where it is installed and through `curl`
+  otherwise; `HTTP_CLIENT=xh` or `HTTP_CLIENT=curl` insists on one, and
+  `/about` has an `http` line with the client in use and its version. Both
+  behave the same: one `http` function makes every request, keys still never
+  appear on a command line (`xh` gets them in a private session file), and
+  timeouts, redirects for the web tools and the `web_fetch` size limit work as
+  before. The Nix package and
+  dev shell now include `xh`.
+- The `/about` card is grouped into sections (model, session, workspace,
+  tools, files, prompts, runtime) and fits in 80 columns: long values wrap
+  under their column, paths break after a `/` and show the home directory as
+  `~`, each prompt has its own line, and the runtime section lists the HTTP
+  client, bash and jq on separate lines.
+
+### Fixed
+
+- Long sessions and large files no longer make commands fail with "Argument
+  list too long" when the shell exports a variable whose name agent.sh also
+  uses internally (`MESSAGES`, `out`, `content`, …), or when a plugin turns
+  on `set -a`. Bash kept such names exported, so the history or the file being
+  edited went into the environment of every program the agent started; an
+  edit of a file over ~128 KiB failed this way. agent.sh now unexports
+  inherited lower-case variables at startup (proxy settings such as
+  `http_proxy` stay exported) and passes them on unchanged to the commands the
+  model runs and to explorers. Other helpers it starts (`jq`, `curl`, plugins'
+  commands) no longer see them.
+- A session whose settings cannot be built is no longer fatal: a warning says
+  it was not saved.
+
 ## [0.6.2] - 2026-11-26
 
 ### Added

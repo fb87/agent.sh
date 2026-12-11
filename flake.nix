@@ -51,6 +51,7 @@
           default = pkgs.mkShell {
             packages = with pkgs; [
               bashInteractive
+              xh
               curl
               jq
               fzf ripgrep ast-grep fd
