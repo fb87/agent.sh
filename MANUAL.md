@@ -275,8 +275,8 @@ to *.md to override it". Rename an example to its `.md` name and edit it to
 override that prompt. A fresh session also prints the `/about` card so you can
 see what is in effect.
 
-Plugins live in `~/.config/agent.sh/plugins/*.sh`, the Copilot token in
-`~/.config/agent.sh/auth.json`, sessions in
+Plugin files supplied through `AGENT_PLUGINS` are loaded as configured; the
+Copilot token is in `~/.config/agent.sh/auth.json`, sessions in
 `~/.local/state/agent.sh/sessions/`.
 
 ---
@@ -294,15 +294,13 @@ From strongest to weakest:
 4. **Built-in defaults**.
 
 For the *same* provider, the top-level `model`, `url`, `api_key`, `reasoning`
-and `thinking` at the top of the user file override those at the top of the
-system file; a `providers` entry is filled field by field, system first, with
+`thinking` and `temperature` at the top of the user file override those at the
+top of the system file; a `providers` entry is filled field by field, system first, with
 non-empty user values winning. If the top-level settings name a different
 provider than the one selected, they are ignored with a note:
 
 ```
-note: the model, url, api_key, reasoning and thinking at the top of
-~/.config/agent.sh/config.json are for provider "openai", not "opencode";
-use "providers" for more
+note: top-level config settings are for provider "openai", not "opencode"; use "providers" for more
 ```
 
 An empty environment variable counts as "set to empty" (and, for `MODEL`, is an
@@ -317,7 +315,6 @@ error later), because `agent.sh` distinguishes unset from empty.
   "url": "https://opencode.ai/zen/go/v1/responses",
   "api_key": "sk-…",
   "reasoning": "low",
-  "thinking": "on",
   "temperature": 0.2,
   "brave_api_key": "…",
   "tavily_api_key": "…",
@@ -345,7 +342,7 @@ Read from the file:
 | `url` | endpoint for that provider |
 | `api_key` | key for that provider |
 | `reasoning` | `minimal`, `low`, `medium`, `high`, `default` |
-| `thinking` | `on`, `off`, `default` |
+| `thinking` | `on`, `off`, `default` (Ollama only; `on` and `off` override `reasoning`) |
 | `temperature` | 0–2 |
 | `providers` | per-provider `url`, `model`, `api_key`, `reasoning`; new names allowed |
 | `brave_api_key`, `tavily_api_key` | web search keys (environment wins) |
@@ -378,7 +375,7 @@ Every variable below is read once at startup.
 | `OPENCODE_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` | — | key for that provider |
 | `COPILOT_GITHUB_TOKEN` | — | GitHub token for Copilot |
 | `REASONING` | provider's | `minimal`, `low`, `medium`, `high`, empty |
-| `THINKING` | server | `on`, `off` |
+| `THINKING` | server | `on`, `off` (Ollama only) |
 | `TEMPERATURE` | server | 0–2 |
 | `CONTEXT` | `0` | model window in tokens (0 = unknown) |
 | `TIMEOUT` | `300` | seconds of network silence before giving up |
@@ -435,7 +432,7 @@ Every variable below is read once at startup.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `XDG_CONFIG_HOME` | `~/.config` | base for the config directory |
-| `AGENT_CONFIG_DIR` | `$XDG_CONFIG_HOME/agent.sh` | config, prompts, plugins, `auth.json` |
+| `AGENT_CONFIG_DIR` | `$XDG_CONFIG_HOME/agent.sh` | config, prompts, `auth.json` |
 | `AGENT_CONFIG` | `$AGENT_CONFIG_DIR/config.json` | user config file |
 | `AGENT_SYSTEM_CONFIG` | `/etc/agent.sh/config.json` | system config file |
 | `AGENT_PLUGINS` | — | colon-separated plugin files/dirs; `none` loads none |
@@ -550,8 +547,7 @@ For an ordinary provider, in order:
 4. The plugin's `P_KEY`, for built-in providers only (source `plugin`).
 5. The top-level `api_key` (source `config`), when the top-level settings are
    for this provider.
-6. `OPENCODE_API_KEY` for a custom provider (legacy fallback).
-7. For a `local` provider: none.
+6. For a `local` provider: none.
 
 If none applies, the error lists the ways to set one. A key from one provider
 is never sent to another.
@@ -1010,7 +1006,7 @@ can add commands, tools, providers and hooks.
 
 ### Loading
 
-- `$CONFIG_DIR/plugins/*.sh` is always loaded, in name order.
+- the configured plugin files is always loaded, in name order.
 - `AGENT_PLUGINS` adds more: a colon-separated list of files or directories
   (a directory expands to its `*.sh`). `AGENT_PLUGINS=none` loads nothing.
   A missing path prints "AGENT_PLUGINS: X does not exist".
@@ -1085,7 +1081,7 @@ stdout is the reason shown to the model ("Not run: a plugin blocked this call:
 
 `/plugins` lists the loaded files, then `commands`, `tools`, `providers` and
 `hooks`. With nothing loaded: "No plugins. Put *.sh files in
-<config dir>/plugins (see the README)."
+<config dir>the configured paths (see the README)."
 
 ---
 

@@ -8,6 +8,7 @@
 #
 # Usage: agent.sh [-y] [-p | -b] [-i] [-c | -r SESSION_ID] [-h] [-V] [prompt...]
 #        agent.sh -l [all]
+#        agent.sh --clean-session DAYS
 #        agent.sh --login [copilot]
 #   -y       run commands without asking (same as AUTO=1)
 #   -p       start in plan mode: read-only commands, no edits (--plan)
@@ -16,17 +17,19 @@
 #   -c       continue the most recent session in this directory
 #   -r ID    resume a specific session (full id or a unique prefix)
 #   -l       list saved sessions for this directory ("all": every directory)
+#   --clean-session DAYS   remove saved sessions older than DAYS days
 #   -h       show this help (--help works too)
 #   -V       show the version (--version works too)
 #   prompt   optional first message; the agent answers it and exits (one-shot)
 #            unless -i is given (put -- before a prompt that starts with '-')
 #
-# REPL commands: /help  /about  /model  /compact  /sessions [all]
+# REPL commands: /help  /about  /model  /compact  /session [all|del ID]
 #                /resume ID  /reset  /auto  /plan  /build  /exit (Ctrl-D)
 # /model shows the model, reasoning effort, thinking and temperature;
 # /model set temperature 0.1 (or reasoning medium, thinking off) changes one
 # for this run, as do the MODEL, REASONING, THINKING and TEMPERATURE
-# environment variables. /model list prints the models the endpoint offers
+# environment variables. Thinking on/off is Ollama-only and overrides
+# reasoning. /model list prints the models the endpoint offers
 # and /model use picks one by number or name. /context shows the window and
 # /context 128000 sets it in tokens at any time (/context compact BYTES sets
 # the compaction threshold itself); a session keeps both.
@@ -42,7 +45,7 @@
 # CONTEXT is the model's window in tokens. When it is set, COMPACT_AT
 # defaults to half of it, at 4 bytes per token (CONTEXT=128000 compacts at
 # 256000 bytes); unset or 0, it keeps the old 100000 bytes.
-# Plugins: *.sh files in $XDG_CONFIG_HOME/agent.sh/plugins (and AGENT_PLUGINS)
+# Plugins are configured with AGENT_PLUGINS
 # are sourced at startup and add commands, tools, providers and hooks;
 # /plugins lists them, AGENT_PLUGINS=none loads none (README, "Plugins").
 # /tmp on forks a temporary, unsaved session; /tmp off goes back.
@@ -202,6 +205,7 @@ AGENT_API_KEY_ENV="${AGENT_API_KEY-}"
 BRAVE_KEY="${BRAVE_API_KEY-}"
 TAVILY_KEY="${TAVILY_API_KEY-}"
 # The key each built-in provider takes from the environment (ENVKEY_<name>)
+# shellcheck disable=SC2034  # read indirectly through ENVKEY_<provider>
 ENVKEY_opencode="${OPENCODE_API_KEY-}"
 # shellcheck disable=SC2034  # read indirectly through ENVKEY_<provider>
 ENVKEY_openai="${OPENAI_API_KEY-}"
@@ -281,6 +285,7 @@ INSTALL_DIR=""                         # directory containing agent.sh
 CFG_MODEL=""; CFG_URL=""; CFG_API_KEY=""     # top level of the config
 CFG_REASONING=""; CFG_REASONING_SET=0
 CFG_THINKING=""; CFG_THINKING_SET=0
+CFG_TEMPERATURE=""
 API_KEY=""                             # set by load_settings
 API_KEY_SOURCE=""
 PKIND="plain"                          # opencode, copilot, local or plain
@@ -328,9 +333,8 @@ resolve_self() {
 
 # ----------------------------------------------------------------- plugins
 
-# Plugins are bash files, *.sh in $CONFIG_DIR/plugins (and the files or
-# directories of AGENT_PLUGINS, separated by colons; AGENT_PLUGINS=none loads
-# none).
+# Plugins are bash files from AGENT_PLUGINS, separated by colons;
+# AGENT_PLUGINS=none loads none.
 # Each is sourced into this shell at startup, so it is trusted code with the
 # reach of the script itself. At load time it only registers what it adds:
 #
@@ -362,7 +366,7 @@ PLUGIN_CURRENT=""
 PLUGIN_ERR=""
 AGENT_PROMPT=""
 PLUGIN_BUILTIN_COMMANDS=" help about model provider login compact context"
-PLUGIN_BUILTIN_COMMANDS+=" sessions resume reset auto plan build exit quit"
+PLUGIN_BUILTIN_COMMANDS+=" session resume reset auto plan build exit quit"
 PLUGIN_BUILTIN_COMMANDS+=" plugins todo tmp "
 PLUGIN_BUILTIN_TOOLS=" bash read write edit web_search web_fetch explore todo "
 PLUGIN_BUILTIN_PROVIDERS=" opencode opencode-go copilot github-copilot openai"
@@ -583,7 +587,7 @@ plugin_command_match() {
 plugin_info() {
   local f n t line h
   if [[ -z "$PLUGIN_FILES" ]]; then
-    printf 'No plugins. Put *.sh files in %s/plugins (see the README).\n' \
+    printf 'No plugins. Put *.sh files in %sthe configured paths (see the README).\n' \
       "$CONFIG_DIR"
     return 0
   fi
@@ -778,23 +782,21 @@ resolve_provider() {
   fi
   if (( initial )) && [[ -n "$AGENT_API_KEY_ENV" ]]; then
     R_KEY="$AGENT_API_KEY_ENV"; R_KEY_SRC="env AGENT_API_KEY"
-  elif [[ -n "$(env_key "$name")" ]]; then
-    R_KEY="$(env_key "$name")"; R_KEY_SRC="env $(upper "$name")_API_KEY"
+  elif [[ -n "$(env_key "$R_NAME")" ]]; then
+    R_KEY="$(env_key "$R_NAME")"; R_KEY_SRC="env $(upper "$R_NAME")_API_KEY"
   elif [[ -n "$cp_key" ]]; then
     R_KEY="$cp_key"; R_KEY_SRC="config providers.$name"
   elif (( builtin )) && [[ -n "${P_KEY:-}" ]]; then
     R_KEY="$P_KEY"; R_KEY_SRC="plugin"
   elif (( initial )) && [[ -n "$API_KEY" ]]; then
     R_KEY="$API_KEY"; R_KEY_SRC="$API_KEY_SOURCE"
-  elif (( initial && ! builtin )) && [[ -n "$ENVKEY_opencode" ]]; then
-    R_KEY="$ENVKEY_opencode"; R_KEY_SRC="env OPENCODE_API_KEY"
   elif [[ "$R_KIND" == local ]]; then
     R_KEY="none"; R_KEY_SRC="none needed"
   else
     R_ERR="no API key for provider \"$name\": set "
     if (( initial )); then R_ERR+="AGENT_API_KEY or "; fi
     if (( builtin )) && [[ "$PLUGIN_PROVIDERS" != *" $name "* ]]; then
-      R_ERR+="$(upper "$name")_API_KEY or "
+      R_ERR+="$(upper "$R_NAME")_API_KEY or "
     fi
     R_ERR+="\"api_key\" in $CONFIG_FILE"
     if (( ! builtin )) || [[ "$PLUGIN_PROVIDERS" == *" $name "* ]]; then
@@ -1194,6 +1196,7 @@ provider_use() {
   fi
   if [[ -n "$model" ]]; then R_MODEL="$model"; fi
   commit_provider
+  warn_thinking
   MESSAGES=$(jq -c 'map(del(.reasoning_content))' <<<"$MESSAGES")
   : >"$TMP/models"
   printf 'provider = %s, model = %s\n' "$PROVIDER" "$MODEL"
@@ -1227,8 +1230,15 @@ load_config_file() {
     exit 2
   fi
   v=$(config_get "$f" provider)
-  if [[ -n "$v" ]]; then PROVIDER="$v"; fi
-  # model, url, api_key, reasoning and thinking at the top level belong to
+  if [[ -n "$v" ]]; then
+    if [[ "$(canon_provider "$v")" != "$(canon_provider "$PROVIDER")" ]]; then
+      CFG_MODEL=""; CFG_URL=""; CFG_API_KEY=""; CFG_TEMPERATURE=""
+      CFG_REASONING=""; CFG_REASONING_SET=0
+      CFG_THINKING=""; CFG_THINKING_SET=0
+    fi
+    PROVIDER="$v"
+  fi
+  # model, url, api_key and generation settings at the top level belong to
   # the provider the file names: load_settings applies them only to it
   v=$(config_get "$f" model)
   if [[ -n "$v" ]]; then CFG_MODEL="$v"; fi
@@ -1260,7 +1270,14 @@ load_config_file() {
     esac
   fi
   v=$(config_get "$f" temperature)
-  if [[ -n "$v" ]]; then TEMPERATURE="$v"; fi
+  if [[ -n "$v" ]]; then CFG_TEMPERATURE="$v"; fi
+}
+
+warn_thinking() {
+  if [[ -n "$THINKING" && "$PROVIDER" != ollama ]]; then
+    printf 'agent.sh: warning: thinking is only supported for Ollama; ignoring it for %s\n' \
+      "$PROVIDER" >&2
+  fi
 }
 
 # Config file(s) first, then the environment, then defaults. Refuses settings
@@ -1283,11 +1300,11 @@ load_settings() {
       REASONING="$CFG_REASONING"; REASONING_GIVEN=1
     fi
     if (( CFG_THINKING_SET )); then THINKING="$CFG_THINKING"; fi
-  elif [[ -n "$CFG_MODEL$CFG_URL$CFG_API_KEY" ]] || (( CFG_REASONING_SET ||
+    TEMPERATURE="$CFG_TEMPERATURE"
+  elif [[ -n "$CFG_MODEL$CFG_URL$CFG_API_KEY$CFG_TEMPERATURE" ]] || (( CFG_REASONING_SET ||
          CFG_THINKING_SET )); then
-    printf 'agent.sh: note: the model, url, api_key, reasoning and thinking' >&2
-    printf ' at the top of %s are for provider "%s", not "%s"; use' \
-      "$CONFIG_FILE" "$CFG_PROVIDER" "$PROVIDER" >&2
+    printf 'agent.sh: note: top-level config settings are for provider "%s", not "%s"; use' \
+      "$CFG_PROVIDER" "$PROVIDER" >&2
     printf ' "providers" for more\n' >&2
   fi
   if [[ -n "$URL_ENV" ]]; then URL="$URL_ENV"; URL_GIVEN=1; fi
@@ -1327,6 +1344,7 @@ load_settings() {
     *) printf 'agent.sh: thinking must be on, off or default\n' >&2
        exit 2 ;;
   esac
+  warn_thinking
   if [[ -n "$TEMPERATURE" ]] && ! jq -en --arg t "$TEMPERATURE" \
        '($t | tonumber?) as $n | $n != null and $n >= 0 and $n <= 2' \
        >/dev/null 2>&1; then
@@ -1466,6 +1484,51 @@ read_prompt() {
   printf '%s' "$FILLED"
 }
 
+# Removes one saved session by full id or unique prefix.
+delete_session() {
+  local id="$1" f resolved removed=0
+  resolved=$(resolve_session "$id") || return 1
+  if [[ "$resolved" == "${SESSION_ID:-}" ]]; then
+    echo "Cannot delete the active session; /reset or /resume another first." >&2
+    return 1
+  fi
+  for f in "$SESSION_DIR/$resolved.json" "$SESSION_DIR/backup/$resolved.json"; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    if rm -- "$f"; then removed=$((removed + 1))
+    else echo "Could not delete session file $f." >&2; return 1
+    fi
+  done
+  if (( removed == 0 )); then
+    echo "Session '$resolved' is no longer saved." >&2
+    return 1
+  fi
+  printf 'Deleted session %s.\n' "$resolved"
+}
+
+# Removes saved sessions older than $1 days, including backups.
+clean_sessions() {
+  local days="$1" f name old removed=0 failed=0
+  [[ "$days" =~ ^[1-9][0-9]*$ ]] || {
+    echo "Usage: agent.sh --clean-session DAYS" >&2
+    return 2
+  }
+  for f in "$SESSION_DIR"/*.json "$SESSION_DIR"/backup/*.json; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    name=${f##*/}; name=${name%.json}
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+    if ! old=$(find "$f" -prune -mtime "+$days" -print 2>/dev/null); then
+      echo "Could not check session file $f." >&2
+      failed=$((failed + 1)); continue
+    fi
+    [[ -n "$old" ]] || continue
+    if rm -- "$f"; then removed=$((removed + 1))
+    else echo "Could not delete session file $f." >&2; failed=$((failed + 1))
+    fi
+  done
+  printf 'Removed %d session(s) older than %s days.\n' "$removed" "$days"
+  (( failed == 0 ))
+}
+
 # Prints the 20 most recent saved sessions ($1 = "all" for every directory)
 # $1 with the home directory shown as ~, never shortened
 tilde_path() {
@@ -1511,7 +1574,7 @@ list_sessions() {
   if (( n == 0 )); then
     if [[ "${1:-}" == all ]]; then echo "No saved sessions."
     else
-      echo "No saved sessions in $(tilde_path "$PWD") (/sessions all lists" \
+      echo "No saved sessions in $(tilde_path "$PWD") (/session all lists" \
         "every workspace)."
     fi
   fi
@@ -1519,6 +1582,12 @@ list_sessions() {
 }
 
 usage() { sed -n '7,/^set -euo/{/^#/s/^# \{0,1\}//p}' "$0"; }
+
+# Keep the automatic byte threshold in sync with the current context window.
+sync_compact_at() {
+  if (( CONTEXT > 0 )); then COMPACT_AT=$(( CONTEXT * 2 ))
+  else COMPACT_AT=100000; fi
+}
 
 # The current model settings (REPL: /model or /model info)
 model_info() {
@@ -1579,8 +1648,15 @@ set_model() {
       esac ;;
     thinking)
       case "$val" in
-        on|yes|true|1|enabled)   THINKING=on ;;
-        off|no|false|0|disabled) THINKING=off ;;
+        on|yes|true|1|enabled|off|no|false|0|disabled)
+          if [[ "$PROVIDER" != ollama ]]; then
+            echo 'Thinking is only supported for Ollama; use reasoning instead.'
+            return 0
+          fi
+          case "$val" in
+            on|yes|true|1|enabled) THINKING=on ;;
+            *) THINKING=off ;;
+          esac ;;
         default|auto)            THINKING="" ;;
         *)  printf 'Thinking must be on, off or default.\n'; return 0 ;;
       esac ;;
@@ -1603,15 +1679,11 @@ set_model() {
         echo "Context must be a number of tokens, or default (unknown)."
         return 0
       fi
-      if (( COMPACT_AT_AUTO )); then
-        if (( CONTEXT > 0 )); then COMPACT_AT=$(( CONTEXT * 2 ))
-        else COMPACT_AT=100000; fi
-      fi ;;
+      (( COMPACT_AT_AUTO )) && sync_compact_at ;;
     compact_at)
       if [[ "$val" == default ]]; then
         COMPACT_AT_AUTO=1
-        if (( CONTEXT > 0 )); then COMPACT_AT=$(( CONTEXT * 2 ))
-        else COMPACT_AT=100000; fi
+        sync_compact_at
       elif [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
         COMPACT_AT="$val"; COMPACT_AT_AUTO=0
       else
@@ -1845,6 +1917,14 @@ while (( $# )); do
     --plan)    ARGS+=(-p); shift ;;       # in order, so the last one wins
     --build)   ARGS+=(-b); shift ;;
     --new)     NEW_SESSION=1; shift ;;
+    --clean-session)
+               [[ -n "${2:-}" && "${2:0:1}" != "-" ]] || {
+                 echo "agent.sh: --clean-session needs DAYS" >&2; exit 2;
+               }
+               [[ -z "${3:-}" ]] || {
+                 echo "agent.sh: --clean-session takes one argument" >&2; exit 2;
+               }
+               clean_sessions "$2"; exit $? ;;
     --login)   LOGIN=copilot; shift          # the only login there is
                case "${1:-}" in
                  copilot|github-copilot) shift ;;
@@ -1964,8 +2044,7 @@ done
 COMPACT_AT_AUTO=0
 if [[ -z "$COMPACT_AT" ]]; then
   COMPACT_AT_AUTO=1
-  if (( CONTEXT > 0 )); then COMPACT_AT=$(( CONTEXT * 2 ))
-  else COMPACT_AT=100000; fi
+  sync_compact_at
 fi
 for dep in WEB_TIMEOUT READ_LINES MAX_OUT COMPACT_AT TIMEOUT \
            AGENT_HISTORY_MAX; do
@@ -2735,6 +2814,7 @@ restore_settings() {
     TEMPERATURE="$t"
   fi
   if [[ "$th" =~ ^(|on|off)$ ]] && (( ! keep_th )); then THINKING="$th"; fi
+  warn_thinking
   if [[ "$cx" =~ ^[0-9]+$ ]] && (( ! keep_cx )); then CONTEXT="$cx"; fi
   if [[ "$ca" == auto ]] && (( ! keep_ca )); then
     COMPACT_AT_AUTO=1
@@ -2997,7 +3077,7 @@ show_stream() {
 }
 
 # Rebuilds the assistant message from the saved SSE stream. Output is one of
-#   {message: {...}, streamed: true|false}   or   {error: ...}
+#   {message: {...}, streamed: true|false}   or   {error: ..., partial_content?: ...}
 # With $partial, an unfinished stream still yields what arrived so far.
 ASSEMBLE='
   [inputs | sub("\r$"; "")] as $lines
@@ -3012,7 +3092,9 @@ ASSEMBLE='
         else {error: (if ($body | type) == "object"
                       then ($body.error // $body) else $body end)} end
     elif any($ev[]; .error? != null) then
-      {error: first($ev[] | select(.error? != null) | .error)}
+      {error: first($ev[] | select(.error? != null) | .error),
+       partial_content: ([$ev[] | .choices[0]?.delta?.content? // empty]
+                         | join(""))}
     else
       (reduce ($ev[] | .choices[0]?.delta? // empty) as $d
           ({role: "assistant", content: ""};
@@ -3063,9 +3145,11 @@ http_post() {
 # The request body for the /responses API: $1 is 1 for no tools, $2 a chat
 # messages array. System messages become "instructions", the rest "input".
 responses_body() {
+  local thinking=""
+  if [[ "$PROVIDER" == ollama ]]; then thinking="$THINKING"; fi
   jq -c --arg model "$MODEL" --argjson tools "$TOOLS" \
     --argjson notools "$1" --arg reasoning "$REASONING" \
-    --arg temperature "$TEMPERATURE" '
+    --arg temperature "$TEMPERATURE" --arg thinking "$thinking" '
     . as $m
     | {model: $model,
        instructions: ([$m[] | select(.role == "system")
@@ -3085,7 +3169,8 @@ responses_body() {
                  name: .function.name, arguments: .function.arguments})
            else {role: .role, content: .content} end],
        stream: true, store: false}
-    + (if $reasoning == "" then {}
+    + (if $thinking != "" then {think: ($thinking == "on")}
+       elif $reasoning == "" then {}
        else {reasoning: {effort: $reasoning}} end)
     + (if $temperature == "" then {}
        else {temperature: ($temperature | tonumber)} end)
@@ -3142,11 +3227,13 @@ resp2chat() {
                .out = [(chunk({}; (if .calls > 0 then "tool_calls"
                                    else "stop" end)) | line), "data: [DONE]"]
              elif $e.type == "response.incomplete" then
-               .out = [(chunk({}; "length") | line), "data: [DONE]"]
+               ($e.response.incomplete_details.reason // "unknown reason") as $why
+               | .out = [{error: {message: ("response incomplete: " + $why)}}
+                         | line]
              elif ($e.type == "response.failed" or $e.type == "error") then
                ($e.response.error // $e.error // $e) as $x
                | .out = [{error: {message: ($x.message // ($x | tojson))}}
-                         | tojson]
+                         | line]
              else . end
          end;
        .out[])'
@@ -4555,6 +4642,7 @@ tmp_session() {
             'length - $k | if . < 0 then 0 else . end' <<<"$MESSAGES")
       MESSAGES="$TMP_KEEP_MSGS"; TODOS="$TMP_KEEP_TODOS"; TMP_ON=0
       TMP_KEEP_MSGS=""; TMP_KEEP_TODOS=""
+      apply_mode "$MODE"
       printf 'Back to session %s; the temporary one (%s new messages) was' \
         "${SESSION_ID:0:8}" "$n"
       printf ' dropped.\n' ;;
@@ -4685,6 +4773,24 @@ abort_turn() {
   esac
 }
 
+fail_reply() {
+  local result="$1" errtext msg
+  errtext=$(jq -r '(.error // "(no response)")
+      | if type == "object" then (.message // tojson) else . end
+      | if . == "" then "(no response)" else . end' <<<"$result")
+  printf 'API error: %s\n' "$errtext" >&2
+  msg=$(jq -c '(.partial_content // "") | select(. != "")
+      | {role: "assistant", content: (. + "\n[incomplete response]")}' \
+      <<<"$result")
+  if [[ -n "$msg" ]]; then
+    append "$msg"
+    if (( SUB )); then jq -r '.content' <<<"$msg"; fi
+  else
+    abort_turn
+  fi
+  TURN_OK=0
+}
+
 # The arguments of a tool call as an object: normally a JSON *string*, but some
 # backends send an object
 ARG='(.function.arguments | if type == "string" then fromjson? else . end)'
@@ -4693,7 +4799,8 @@ ARG='(.function.arguments | if type == "string" then fromjson? else . end)'
 # TURN_OK is 0 afterwards if the turn failed or was interrupted.
 TURN_OK=1
 run_turn() {
-  local result msg call id name cmd out n ncalls steps=0 args errtext blocked
+  local result msg call id name cmd out n ncalls steps=0 args blocked
+  local -a sub_blocked=()
   TURN_OK=1
   while true; do
     INTERRUPTED=0
@@ -4714,13 +4821,7 @@ run_turn() {
 
     result=$(assemble)
     if ! msg=$(jq -ce '.message // empty' <<<"$result"); then
-      echo "API error:" >&2
-      errtext=$(jq -r '(.error // "(no response)")
-             | if type == "object" then (.message // tojson) else . end
-             | if . == "" then "(no response)" else . end' <<<"$result")
-      printf '%s\n' "$errtext" >&2
-      abort_turn
-      TURN_OK=0
+      fail_reply "$result"
       return
     fi
 
@@ -4741,18 +4842,26 @@ run_turn() {
     # Explorers first: they work in the background while the other calls of
     # this reply run, and each is collected at its place in the order
     SUB_PIDS=(); SUB_T0=(); SUB_QUEUE=(); SUB_QPOS=0; SUB_RUNNING=0
+    sub_blocked=()
     if (( SUBAGENTS )); then
       mkdir -p "$SUB_DIR"
       n=0
       while IFS= read -r call; do
+        (( INTERRUPTED )) && break
         n=$((n + 1))
         [[ "$(jq -r '.function.name' <<<"$call")" == explore ]] || continue
-        jq -r "$ARG"' | .task? // empty' <<<"$call" >"$SUB_DIR/$n.task"
+        args=$(jq -c "$ARG"' | objects' <<<"$call" 2>/dev/null) || args=""
+        [[ -n "$args" ]] || args='{}'
+        if ! blocked=$(plugin_tool_allowed explore "$args" 9>&2); then
+          sub_blocked[n]="$blocked"
+          continue
+        fi
+        jq -r '.task | strings' <<<"$args" >"$SUB_DIR/$n.task"
         if [[ -n "$(tr -d '[:space:]' <"$SUB_DIR/$n.task")" ]]; then
           SUB_QUEUE+=("$n")
         fi
       done < <(jq -c '.tool_calls[]' <<<"$msg")
-      sub_fill
+      if (( ! INTERRUPTED )); then sub_fill; fi
     fi
 
     n=0
@@ -4767,7 +4876,11 @@ run_turn() {
         sub_kill_all
         out="Skipped: the user interrupted."
       elif [[ "$name" == explore ]] && (( SUBAGENTS )); then
-        if [[ -n "${SUB_PIDS[n]:-}" ]]; then
+        if [[ -n "${sub_blocked[n]+x}" ]]; then
+          blocked="${sub_blocked[n]}"
+          out="Not run: a plugin blocked this call${blocked:+: $blocked}."
+          printf '\033[33m%s\033[0m\n' "$out" >&2
+        elif [[ -n "${SUB_PIDS[n]:-}" ]]; then
           sub_collect "$n"
           out="$TOOL_OUT"
           sub_fill                        # a slot is free: start the next one
@@ -4823,8 +4936,8 @@ run_turn() {
       result=$(assemble)
       if ! msg=$(jq -ce '.message // empty | del(.tool_calls)' <<<"$result")
       then
-        echo "API error: no final answer after the step limit." >&2
-        abort_turn; TURN_OK=0
+        echo "No final answer after the step limit." >&2
+        fail_reply "$result"
         return
       fi
       append "$msg"
@@ -4939,6 +5052,41 @@ read_more() {
   done
 }
 
+show_help() {
+  cat <<EOF
+/about           version, author, model and session details
+/provider list   list providers; /provider use NAME [MODEL] switches
+/login copilot   sign in to GitHub Copilot
+/model list      list endpoint models; /model use ID switches
+/model           show settings; /model set KEY VALUE changes one
+/context         show/set context; /context compact BYTES sets compaction
+/tmp on|off      fork or leave an unsaved temporary session
+/compact         summarize history (automatic above $COMPACT_AT bytes)
+/session [all|del ID]  list, list all, or delete a session
+/reset           start a new session, keeping the old one resumable
+/auto            toggle command confirmation (now: $AUTO)
+/plan [TEXT]     read-only planning mode
+/build [TEXT]    leave plan mode and allow edits
+/todo [clear]    show or clear this session's todo list
+/plugins         show loaded plugins and their additions
+/exit            quit (or Ctrl-D)
+EOF
+  if [[ -n "$PLUGIN_COMMAND_HELP" ]]; then
+    echo
+    echo "Plugin commands:"
+    while IFS=$'\x1f' read -r n1 h1 _; do
+      [[ -n "$n1" ]] && printf '/%-15s %s\n' "$n1" "$h1"
+    done <<<"$PLUGIN_COMMAND_HELP"
+  fi
+  local cmds
+  cmds=$(list_commands)
+  if [[ -n "$cmds" ]]; then
+    echo
+    echo "Prompt commands (text after the name is passed along):"
+    printf '%s\n' "$cmds"
+  fi
+}
+
 plugin_hooks start
 input="$FIRST_PROMPT"
 while true; do
@@ -4968,8 +5116,16 @@ while true; do
   fi
   case "$input" in
     /exit|/quit) break ;;
-    /sessions)       list_sessions;     echo "Resume one with: /resume <id>" ;;
-    "/sessions all") list_sessions all; echo "Resume one with: /resume <id>" ;;
+    /session)        list_sessions;     echo "Resume one with: /resume <id>" ;;
+    "/session all")  list_sessions all; echo "Resume one with: /resume <id>" ;;
+    "/session del"|"/session del "*)
+            read -r arg rest <<<"${input#/session del}" || true
+            if [[ -n "${rest:-}" || -z "${arg:-}" ]]; then
+              echo "Usage: /session del <id>"
+            else
+              delete_session "$arg" || true
+            fi ;;
+    "/session "*) echo "Usage: /session [all|del <id>]" ;;
     /tmp|"/tmp "*) read -r arg _ <<<"${input#/tmp}" || true
             tmp_session "${arg:-}" ;;
     /resume|"/resume "*)
@@ -5058,57 +5214,7 @@ The current one is kept as a backup. [y/N] " ans </dev/tty || ans=""
             input="$arg"
             # the text is a prompt: go round again without reading a line
             if [[ -n "$input" ]]; then continue; fi ;;
-    /help)  echo "/about           version, author, model and session details"
-            echo "/provider list   the providers you can use (current one"\
-                 "marked)"
-            echo "/provider use N  switch provider (and optionally its"\
-                 "model): /provider use copilot gpt-4.1"
-            echo "/login copilot   sign in to GitHub Copilot"
-            echo "/model list      list the endpoint's models (current one"\
-                 "marked)"
-            echo "/model use ID    switch by number or name for this run"
-            echo "/model           model settings: name, reasoning,"\
-                 "thinking, temperature"
-            echo "                 (/model set temperature 0.1, /model"\
-                 " set reasoning medium)"
-            echo "/context         show the context window; /context 128000"\
-                 "sets it in tokens,"
-            echo "                 /context compact 200000 sets the byte"\
-                 "limit (default resets)"
-            echo "/tmp on|off      fork a temporary session that is not"\
-                 "saved; off goes back"
-            echo "/compact         summarize the conversation to free up"\
-                 "context"
-            echo "                 (automatic above $COMPACT_AT bytes;"\
-                 "AUTO_COMPACT=0 disables)"
-            echo "/sessions [all]  list saved sessions (this directory, or"\
-                 "all)"
-            echo "/resume ID       switch to a saved session (id or unique"\
-                 "prefix)"
-            echo "/reset           start a new session (the old one stays"\
-                 "resumable)"
-            echo "/auto            toggle running commands without"\
-                 "confirmation (now: $AUTO)"
-            echo "/plan [TEXT]     plan only: read-only commands, no edits"\
-                 "(TEXT is sent as a prompt)"
-            echo "/build [TEXT]    leave plan mode and allow edits again;"\
-                 "the model is told to carry out the plan"
-            echo "/todo [clear]    the model's todo list for this session"
-            echo "/plugins         loaded plugins and what they added"
-            echo "/exit            quit (or Ctrl-D)"
-            if [[ -n "$PLUGIN_COMMAND_HELP" ]]; then
-              echo
-              echo "Plugin commands:"
-              while IFS=$'\x1f' read -r n1 h1 _; do
-                [[ -n "$n1" ]] && printf '/%-15s %s\n' "$n1" "$h1"
-              done <<<"$PLUGIN_COMMAND_HELP"
-            fi
-            cmds=$(list_commands)
-            if [[ -n "$cmds" ]]; then
-              echo
-              echo "Prompt commands (text after the name is passed along):"
-              printf '%s\n' "$cmds"
-            fi ;;
+    /help)  show_help ;;
     /plugins) plugin_info ;;
     /todo)  todo_show ;;
     "/todo clear") TODOS='[]'; save_session; echo "Todo list cleared." ;;
