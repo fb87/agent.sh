@@ -308,8 +308,8 @@ COPILOT_EDITOR="${COPILOT_EDITOR:-vscode/1.99.3}"
 COPILOT_PLUGIN="${COPILOT_PLUGIN:-copilot-chat/0.26.7}"
 CONFIG_LOADED=0
 
-VERSION="0.6.3"
-RELEASED="2026-12-11"
+VERSION="0.6.4"
+RELEASED="2026-12-17"
 AUTHOR="fb87"                                       # see LICENSE
 
 new_id() {
