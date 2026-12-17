@@ -69,6 +69,25 @@ class H(http.server.BaseHTTPRequestHandler):
         said = json.dumps(said.get("content", ""))
         done = any(i.get("type") == "function_call_output" for i in items)
         base = "http://%s:%d" % self.server.server_address
+        if "FAIL_STREAM" in said:
+            return self.send(200, sse(
+                {"type": "response.output_text.delta", "delta": "partial text"},
+                {"type": "response.failed", "response": {
+                    "error": {"message": "provider stopped"}}}), "text/event-stream")
+        if "INCOMPLETE_STREAM" in said:
+            return self.send(200, sse(
+                {"type": "response.output_text.delta", "delta": "partial text"},
+                {"type": "response.output_item.added", "item": {
+                    "type": "function_call", "id": "i1", "call_id": "c1",
+                    "name": "explore"}},
+                {"type": "response.function_call_arguments.delta", "item_id": "i1",
+                 "delta": '{"task":"read-only fixture"}'},
+                {"type": "response.incomplete", "response": {
+                    "incomplete_details": {"reason": "max_output_tokens"}}}),
+                "text/event-stream")
+        if "EXPLORE_HOOK" in said and not done:
+            return self.send(200, call("explore", {"task": "read-only fixture"}),
+                             "text/event-stream")
         if "RETRY" in said:
             with lock:
                 seen[said] = seen.get(said, 0) + 1
@@ -97,20 +116,41 @@ base="http://127.0.0.1:$(<"$tmp/port")"
 # stderr in $tmp/CLIENT.NAME.{out,err}
 agent() {
   local client="$1" name="$2"; shift 2
+  local rc=0
   mkdir -p "$tmp/$client/config" "$tmp/$client/state" "$tmp/$client/work"
   (cd "$tmp/$client/work" && env HTTP_CLIENT="$client" \
       AGENT_CONFIG_DIR="$tmp/$client/config" \
-      AGENT_SYSTEM_CONFIG="$tmp/no-config" \
+      AGENT_SYSTEM_CONFIG="${TEST_SYSTEM_CONFIG:-$tmp/no-config}" \
+      AGENT_CONFIG="${TEST_CONFIG:-$tmp/no-config}" \
       SESSION_DIR="$tmp/$client/state/sessions" \
       AGENT_HISTFILE="$tmp/$client/state/history" \
-      PROVIDER=openai OPENAI_API_KEY=sk-test MODEL=model-a \
-      URL="$base/v1/responses" SANDBOX=off AUTO_COMPACT=0 AGENT_PLUGINS=none \
+      AGENT_API_KEY= \
+      PROVIDER="${TEST_PROVIDER-openai}" OPENAI_API_KEY=sk-test MODEL=model-a \
+      THINKING="${THINKING-}" SUBAGENTS=1 \
+      URL="$base/v1/responses" SANDBOX=off AUTO_COMPACT=0 \
+      AGENT_PLUGINS="${TEST_PLUGIN:-none}" \
       bash "$root/agent.sh" "$@" \
-      >"$tmp/$client.$name.out" 2>"$tmp/$client.$name.err") ||
-    fail "$client $name: agent.sh exited with an error" "$tmp/$client.$name.err"
+      >"$tmp/$client.$name.out" 2>"$tmp/$client.$name.err") || rc=$?
+  [[ "$rc" == "${EXPECT_RC:-0}" ]] ||
+    fail "$client $name: unexpected exit $rc" "$tmp/$client.$name.err"
 }
 # last_request: the request the server logged last, as JSON
 last_request() { tail -n 1 "$tmp/requests.log"; }
+
+cat >"$tmp/block-explore.sh" <<'SH'
+block_explore() {
+  [[ "$1" != explore ]] && return 0
+  printf 'explorer denied by fixture'
+  return 1
+}
+agent_hook tool_call block_explore
+SH
+cat >"$tmp/system.json" <<'JSON'
+{"provider":"openai","api_key":"system-only","temperature":0.6}
+JSON
+cat >"$tmp/user.json" <<'JSON'
+{"provider":"ollama","providers":{"work":{"url":"https://example.invalid/v1/responses","model":"work-model"}}}
+JSON
 
 ran=0
 for client in xh curl; do
@@ -161,5 +201,46 @@ for client in xh curl; do
   grep -q 'model-b' "$tmp/$client.models.out" "$tmp/$client.models.err" ||
     fail "$client: /model list did not list the models" "$tmp/$client.models.err"
   printf 'PASS: %s /model list\n' "$client"
+
+  : >"$tmp/requests.log"
+  EXPECT_RC=1 agent "$client" incomplete --new 'INCOMPLETE_STREAM'
+  grep -q 'response incomplete: max_output_tokens' "$tmp/$client.incomplete.err"
+  grep -q '^partial text' "$tmp/$client.incomplete.out"
+  jq -es 'length == 1' "$tmp/requests.log" >/dev/null
+  jq -es 'any(.[]; .messages[-1].content == "partial text\n[incomplete response]"
+      and all(.messages[]; .tool_calls == null))' \
+      "$tmp/$client/state/sessions/"*.json >/dev/null
+  EXPECT_RC=1 agent "$client" failed 'FAIL_STREAM'
+  grep -q 'provider stopped' "$tmp/$client.failed.err"
+  printf 'PASS: %s incomplete and failed streams\n' "$client"
+
+  : >"$tmp/requests.log"
+  TEST_PLUGIN="$tmp/block-explore.sh" agent "$client" hook 'EXPLORE_HOOK'
+  jq -es 'length == 2 and (.[1].body.input | any(.[];
+      .type == "function_call_output" and (.output | contains("explorer denied by fixture"))))' \
+      "$tmp/requests.log" >/dev/null
+  printf 'PASS: %s explorer tool hook\n' "$client"
+
+  TEST_CONFIG="$tmp/user.json" OPENCODE_API_KEY=opencode-only \
+    TEST_PROVIDER=work EXPECT_RC=2 agent "$client" no-key /provider
+  grep -q 'no API key for provider "work"' "$tmp/$client.no-key.err"
+  TEST_CONFIG="$tmp/user.json" TEST_SYSTEM_CONFIG="$tmp/system.json" \
+    TEST_PROVIDER=ollama THINKING=on REASONING=high \
+    agent "$client" think-on 'thinking enabled'
+  last_request | jq -e '.headers.Authorization == "Bearer none"
+      and .body.think == true and (.body | has("temperature") or has("reasoning") | not)' >/dev/null
+  TEST_PROVIDER=ollama THINKING=off agent "$client" think-off 'thinking disabled'
+  last_request | jq -e '.body.think == false' >/dev/null
+  THINKING=off agent "$client" unsupported 'unsupported thinking'
+  grep -q 'thinking is only supported for Ollama' "$tmp/$client.unsupported.err"
+  last_request | jq -e '.body | has("think") | not' >/dev/null
+  printf 'PASS: %s provider credentials and thinking\n' "$client"
+
+  mkdir -p "$tmp/prompts"
+  printf '%s\n' 'Temporary mode regression marker' >"$tmp/prompts/PLAN.md"
+  printf '%s\n' '/tmp on' '/plan' '/tmp off' 'check current instructions' '/exit' |
+    PROMPT_DIR="$tmp/prompts" agent "$client" tmp-mode --new
+  last_request | jq -e '.body.instructions | contains("Temporary mode regression marker")' >/dev/null
+  printf 'PASS: %s mode after leaving a temporary session\n' "$client"
 done
 (( ran )) || echo "SKIP: neither xh nor curl is installed"

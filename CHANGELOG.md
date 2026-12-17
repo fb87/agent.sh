@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.4] - 2026-12-17
+
+### Added
+
+- A local browser gateway runs agent.sh in a pseudo-terminal and exposes the
+  interactive session through a browser WebSocket connection. It supports
+  passcode authentication, saved-session selection, health checks and loopback
+  binding.
+
+### Changed
+
+- Provider selection and generation settings are isolated correctly when the
+  configured provider differs from the system provider. Ollama-only thinking
+  settings now warn and are ignored by other providers.
+- Added session maintenance commands for listing, deleting and cleaning old
+  sessions.
+- Expanded HTTP client coverage and added gateway and session-cleanup tests.
+
+### Fixed
+
+- Provider credentials and settings no longer leak across provider switches or
+  inherited configuration layers.
+
 ## [0.6.3] - 2026-12-11
 
 ### Changed
@@ -384,7 +407,8 @@ OpenAI-compatible endpoint (OpenCode Go).
 - Model output is trusted as JSON only as far as the API guarantees it; a
   malformed stream aborts the turn rather than being repaired.
 
-[Unreleased]: https://github.com/fb87/agent.sh/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/fb87/agent.sh/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/fb87/agent.sh/releases/tag/v0.6.4
 [0.6.3]: https://github.com/fb87/agent.sh/releases/tag/v0.6.3
 [0.6.2]: https://github.com/fb87/agent.sh/releases/tag/v0.6.2
 [0.6.1]: https://github.com/fb87/agent.sh/releases/tag/v0.6.1

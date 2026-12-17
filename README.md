@@ -7,7 +7,8 @@ and run things in the current directory. Shell plugins can add commands, tools,
 providers and hooks.
 
 The full manual — architecture, every setting, tool, prompt, plugin hook and
-REPL command — is in [MANUAL.md](MANUAL.md).
+REPL command — is in [MANUAL.md](MANUAL.md). The optional local browser gateway
+is documented in [GATEWAY.md](GATEWAY.md).
 
 ```sh
 ./agent.sh                 # REPL
@@ -85,7 +86,6 @@ An example user config:
   "model": "deepseek-v4.1-flash",
   "api_key": "sk-...",
   "reasoning": "low",
-  "thinking": "off",
   "temperature": 0.2,
   "providers": {
     "work": {
@@ -105,14 +105,15 @@ An example user config:
 | `url` | the provider's endpoint | Responses API URL, ends in `/responses` |
 | `api_key` | unset | API key; keep the file at mode `0600` |
 | `reasoning` | the provider's default | `minimal`, `low`, `medium`, `high` or `default` |
-| `thinking` | server default | `on`, `off` or `default` |
+| `thinking` | server default | `on`, `off` or `default` (Ollama only, overrides `reasoning` when set) |
 | `temperature` | server default | number from `0` to `2` |
 | `providers` | `{}` | per-provider `url`, `model`, `api_key` and `reasoning`; a name that is not built in adds a provider |
 
 The top-level `provider`, `model`, `url`, `api_key`, `reasoning`, `thinking`
-and `temperature` belong together: `model`, `url`, `api_key` and `reasoning`
-apply to the provider that `provider` names at startup. Switching provider in
-the REPL (`/provider use`) uses only the new provider's own key and settings,
+and `temperature` belong together. If the user config selects a different
+provider than the system config, it does not inherit those top-level settings.
+Switching provider in the REPL (`/provider use`) uses only the new provider's
+own key and settings,
 so one provider's key is never sent to another endpoint; agent.sh says so when
 it ignores a top-level value. Inside `providers`, a field in the user's file
 wins over the same field in the system file, and the remaining fields still
@@ -336,9 +337,7 @@ are never overwritten.
 
 ## Plugins
 
-A plugin is a bash file sourced into `agent.sh` at startup. Put `*.sh` files
-in `$XDG_CONFIG_HOME/agent.sh/plugins/`, or name files and directories in
-`AGENT_PLUGINS` (colon-separated; `AGENT_PLUGINS=none` loads none). A plugin
+A plugin is a bash file sourced into `agent.sh` at startup. Name plugin files and directories in `AGENT_PLUGINS` (colon-separated; `AGENT_PLUGINS=none` loads none). A plugin
 runs as trusted code with the full reach of the script, so only install ones
 you have read. A file or directory that anybody can write to, or that belongs
 to another user, is not loaded; a plugin that fails to load is reported and
@@ -370,7 +369,7 @@ A plugin tool that is not `ro` asks for confirmation like a command (unless
 run hooks. `/plugins` lists the files loaded and what each added; `/help`
 lists plugin commands next to the built-in ones.
 
-A small plugin in `~/.config/agent.sh/plugins/todos.sh`:
+A small plugin in a configured plugin file:
 
 ```sh
 agent_tool todos "list the TODO comments in the project" \
@@ -408,8 +407,11 @@ cmd_stamp() {
 | `/todo clear` | clear the todo list |
 | `/tmp on\|off` | fork a temporary session that is not saved; `off` goes back |
 | `/compact` | summarize the history (also automatic past `COMPACT_AT`) |
-| `/sessions [all]` | list saved sessions |
+| `/session` | list saved sessions in the current workspace |
+| `/session all` | list saved sessions across all workspaces |
+| `/session del ID` | delete a saved, inactive session by id or unique prefix |
 | `/resume ID` | switch to a session by id or unique prefix |
+| `agent.sh --clean-session DAYS` | remove saved sessions older than the positive number of complete days, including backups |
 | `/reset` | start a new session (asks first; the old one stays as a backup) |
 | `/auto` | toggle command confirmation |
 | `/plan [text]` / `/build [text]` | switch between read-only and editing modes; `text` is sent as the next prompt |
@@ -417,7 +419,9 @@ cmd_stamp() {
 
 Flags: `-y` (run commands without asking, except the ones below), `-p`/`--plan`
 and `-b`/`--build` (the last one wins), `-i` (stay in the REPL after a prompt),
-`-c`, `-r ID`, `-l [all]`, `--new`, `--login [copilot]`, `-h`, `-V`. A prompt
+`-c`, `-r ID`, `-l [all]`, `--new`, `--login [copilot]`, `-h`, `-V`.
+The standalone maintenance command `agent.sh --clean-session DAYS` removes old
+sessions and exits. A prompt
 on the command line is answered and the agent exits; if the turn fails, the
 exit status is non-zero, so one-shot runs can be used from scripts. `--` ends
 option parsing. `--login [copilot]` signs in to GitHub Copilot and exits (see
@@ -441,7 +445,7 @@ There is one session per workspace. Starting fresh in a directory that already
 has one asks whether to resume it (`r`), start a new one (`n`, the old one is
 kept as a backup) or cancel (`c`); `--new` starts over without asking, and a
 one-shot run there is not saved unless you pass `-c` or `--new`. A backup
-shows up in `/sessions` with a `backup` tag. Resuming a session of another
+shows up in `/session` with a `backup` tag. Resuming a session of another
 workspace opens it as a temporary one (`/tmp`), which is never saved.
 
 A command is stopped after `CMD_TIMEOUT` seconds when `timeout` is available.
