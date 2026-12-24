@@ -8,17 +8,26 @@ trap cleanup EXIT
 
 cat >"$tmp/fake-agent" <<'EOF'
 #!/usr/bin/env python3
-import os, signal, sys
+import os, signal, sys, time
 running = True
 def stop(signum, frame):
     print("\nINTERRUPTED", flush=True)
 signal.signal(signal.SIGINT, stop)
+print("args:", sys.argv[1:], flush=True)
 print("fake-agent> ", end="", flush=True)
 for line in sys.stdin:
     line = line.rstrip("\n")
     if line == "/exit":
         print("bye", flush=True)
         break
+    if line == "split":
+        for part in (b"\xc3", b"\xa9 split-done\n"):
+            os.write(1, part); time.sleep(.3)
+        continue
+    if line == "big":
+        for i in range(30000): print("%06d" % i + "x" * 90)
+        print("big-done", flush=True)
+        continue
     print("echo: " + line, flush=True)
     print("fake-agent> ", end="", flush=True)
 EOF
@@ -54,7 +63,7 @@ def post(path, obj, opener=None):
     req=urllib.request.Request(base+path, data=json.dumps(obj).encode(), headers={"Content-Type":"application/json"}, method="POST")
     with ((opener.open if opener else urllib.request.urlopen)(req, timeout=3)) as r:
         return r.status
-assert json.loads(get("/healthz"))["alive"]
+assert json.loads(get("/healthz?session=probe"))["alive"]
 page=get("/")
 assert b"Unlock" in page
 try: post("/auth", {"passcode":"wrong"}); raise AssertionError("wrong passcode")
@@ -66,6 +75,9 @@ assert b"agent.sh" in page
 assert b"sessions-toggle" in page
 first=get("/events?session=work&after=0", opener).decode()
 sessions=json.loads(get("/sessions", opener))
+assert not any(item["id"] == "probe" for item in sessions), "healthz started an agent"
+assert "args: []" in first, first  # not a saved session: no -r
+assert "'-r', 'saved-session'" in get("/events?session=saved-session", opener).decode()
 assert any(item["id"] == "work" for item in sessions)
 saved=next(item for item in sessions if item["id"] == "saved-session")
 assert saved["messages"] == 0
@@ -88,6 +100,18 @@ try:
     raise AssertionError("invalid JSON accepted")
 except urllib.error.HTTPError as e:
     assert e.code == 400
+def refused(path, headers, code, data=None):
+    req=urllib.request.Request(base+path, data=data, headers=headers)
+    try: opener.open(req, timeout=3)
+    except urllib.error.HTTPError as e: assert e.code == code, (path, headers, e.code)
+    else: raise AssertionError((path, headers))
+evil={"Origin":"https://evil.example"}
+refused("/ws", evil, 403)
+refused("/input", {**evil,"Content-Type":"text/plain"}, 403, b'{"input":"x"}')
+refused("/ws", {"Origin":"http://127.0.0.1:1"}, 403)
+refused("/", {"Host":"evil.example:"+port}, 403)
+refused("/events?session=a/b", {}, 400)
+assert post("/auth", {"passcode":"test-passcode"}, opener) == 204
 print("PASS: gateway HTTP PTY bridge")
 PY
 
@@ -99,39 +123,56 @@ a=socket.create_connection(("127.0.0.1", port), timeout=3)
 a.sendall(b"POST /auth HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 28\r\n\r\n{\"passcode\":\"test-passcode\"}")
 reply=a.recv(4096).decode(); a.close()
 cookie=[line.split(': ',1)[1].split(';',1)[0] for line in reply.splitlines() if line.lower().startswith('set-cookie:')][0]
-s=socket.create_connection(("127.0.0.1", port), timeout=3)
-key=base64.b64encode(b"gateway-test-key").decode()
-s.sendall(("GET /ws HTTP/1.1\r\nHost: localhost\r\nCookie: "+cookie+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "+key+"\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-assert b"101 Switching Protocols" in s.recv(4096)
-def exact(n):
-    data=b''
-    while len(data)<n: data += s.recv(n-len(data))
-    return data
-def frame(data):
-    data=data.encode(); mask=b"test"; n=len(data)
-    header=b"\x81"
-    if n < 126: header += bytes([0x80|n])
-    else: header += b"\xfe" + struct.pack('!H', n)
-    return header+mask+bytes(x^mask[i%4] for i,x in enumerate(data))
-def read_frame():
-    h=exact(2); n=h[1]&127
-    if n==126: n=struct.unpack('!H',exact(2))[0]
-    elif n==127: n=struct.unpack('!Q',exact(8))[0]
-    mask=exact(4) if h[1]&128 else None
-    d=exact(n)
-    if mask: d=bytes(x^mask[i%4] for i,x in enumerate(d))
-    return json.loads(d)
-seen=[]
-s.settimeout(3)
-for _ in range(2):
-    seen.append(read_frame())
-s.sendall(frame(json.dumps({'type':'input','data':'ws hello\n'})))
-for _ in range(20):
-    item=read_frame()
-    seen.append(item)
-    if item.get('type')=='output' and 'echo: ws hello' in item.get('data',''): break
-else: raise AssertionError(seen)
-s.sendall(frame(json.dumps({'type':'signal','signal':'INT'})))
-s.close()
+class Client:
+    def __init__(self, session):
+        self.s=socket.create_connection(("127.0.0.1", port), timeout=10)
+        # A buffered reader: frames can arrive together with the handshake.
+        self.f=self.s.makefile("rb")
+        key=base64.b64encode(b"gateway-test-key").decode()
+        self.s.sendall(f"GET /ws?session={session} HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nCookie: {cookie}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+        assert b"101 Switching Protocols" in self.f.readline()
+        while self.f.readline().strip(): pass
+    def send(self, **message):
+        data=json.dumps(message).encode(); mask=b"test"
+        assert len(data) < 126
+        self.s.sendall(b"\x81"+bytes([0x80|len(data)])+mask+bytes(x^mask[i%4] for i,x in enumerate(data)))
+    def read(self):
+        n=self.f.read(2)[1]
+        if n==126: n=struct.unpack('!H',self.f.read(2))[0]
+        elif n==127: n=struct.unpack('!Q',self.f.read(8))[0]
+        return json.loads(self.f.read(n))
+    def until(self, text):
+        seen=""
+        while text not in seen: seen += self.read().get("data","")
+        return seen
+c=Client("default")
+c.until("fake-agent>")
+c.send(type="input", data="ws hello\n"); c.until("echo: ws hello")
+c.send(type="input", data="split\n"); assert "\u00e9 split-done" in c.until("split-done")
+# More output than the 2 MB buffer: nothing repeated, and it keeps flowing.
+c.send(type="input", data="big\n")
+numbers=[int(x[:6]) for x in c.until("big-done").splitlines() if x[6:]=="x"*90]
+assert numbers == sorted(set(numbers)) and numbers[-1] == 29999, len(numbers)
+for i in range(5):
+    c.send(type="input", data=f"after {i}\n"); c.until(f"echo: after {i}")
+c.send(type="signal", signal="INT"); c.until("INTERRUPTED")
+c.send(type="input", data="/exit\n")
+while c.read() != {"type":"state","alive":False}: pass
+c=Client("default"); assert "bye" not in c.until("fake-agent>")
 print("PASS: gateway WebSocket PTY bridge")
 PY
+
+# Without a usable passcode it must not start; a non-ASCII one is usable.
+for config in '{}' '{"gateway":{"passcode":1234}}' '{"gateway":{"passcode":"x"},}'; do
+  printf '%s' "$config" >"$tmp/bad.json"
+  rc=0
+  timeout 5 python3 "$root/gateway.py" --agent "$tmp/fake-agent" --port 0 \
+    --config "$tmp/bad.json" >/dev/null 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || { echo "FAIL: started with $config ($rc)" >&2; exit 1; }
+done
+printf '%s' '{"gateway":{"passcode":"p\u00e4ss"}}' >"$tmp/uni.json"
+(cd "$root" && PYTHONDONTWRITEBYTECODE=1 python3 -c '
+import sys, gateway
+auth = gateway.Auth(sys.argv[1])
+assert auth.check("p\u00e4ss") and not auth.check("pass")' "$tmp/uni.json")
+echo "PASS: gateway configuration"

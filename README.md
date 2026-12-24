@@ -337,7 +337,9 @@ are never overwritten.
 
 ## Plugins
 
-A plugin is a bash file sourced into `agent.sh` at startup. Name plugin files and directories in `AGENT_PLUGINS` (colon-separated; `AGENT_PLUGINS=none` loads none). A plugin
+A plugin is a bash file sourced into `agent.sh` at startup. Put `*.sh` files
+in `$XDG_CONFIG_HOME/agent.sh/plugins/`, or name files and directories in
+`AGENT_PLUGINS` (colon-separated; `AGENT_PLUGINS=none` loads none). A plugin
 runs as trusted code with the full reach of the script, so only install ones
 you have read. A file or directory that anybody can write to, or that belongs
 to another user, is not loaded; a plugin that fails to load is reported and
@@ -369,7 +371,7 @@ A plugin tool that is not `ro` asks for confirmation like a command (unless
 run hooks. `/plugins` lists the files loaded and what each added; `/help`
 lists plugin commands next to the built-in ones.
 
-A small plugin in a configured plugin file:
+A small plugin in `~/.config/agent.sh/plugins/todos.sh`:
 
 ```sh
 agent_tool todos "list the TODO comments in the project" \

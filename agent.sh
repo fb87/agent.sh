@@ -45,7 +45,7 @@
 # CONTEXT is the model's window in tokens. When it is set, COMPACT_AT
 # defaults to half of it, at 4 bytes per token (CONTEXT=128000 compacts at
 # 256000 bytes); unset or 0, it keeps the old 100000 bytes.
-# Plugins are configured with AGENT_PLUGINS
+# Plugins: *.sh files in $XDG_CONFIG_HOME/agent.sh/plugins (and AGENT_PLUGINS)
 # are sourced at startup and add commands, tools, providers and hooks;
 # /plugins lists them, AGENT_PLUGINS=none loads none (README, "Plugins").
 # /tmp on forks a temporary, unsaved session; /tmp off goes back.
@@ -333,8 +333,9 @@ resolve_self() {
 
 # ----------------------------------------------------------------- plugins
 
-# Plugins are bash files from AGENT_PLUGINS, separated by colons;
-# AGENT_PLUGINS=none loads none.
+# Plugins are bash files, *.sh in $CONFIG_DIR/plugins (and the files or
+# directories of AGENT_PLUGINS, separated by colons; AGENT_PLUGINS=none loads
+# none).
 # Each is sourced into this shell at startup, so it is trusted code with the
 # reach of the script itself. At load time it only registers what it adds:
 #
@@ -366,7 +367,7 @@ PLUGIN_CURRENT=""
 PLUGIN_ERR=""
 AGENT_PROMPT=""
 PLUGIN_BUILTIN_COMMANDS=" help about model provider login compact context"
-PLUGIN_BUILTIN_COMMANDS+=" session resume reset auto plan build exit quit"
+PLUGIN_BUILTIN_COMMANDS+=" session sessions resume reset auto plan build exit quit"
 PLUGIN_BUILTIN_COMMANDS+=" plugins todo tmp "
 PLUGIN_BUILTIN_TOOLS=" bash read write edit web_search web_fetch explore todo "
 PLUGIN_BUILTIN_PROVIDERS=" opencode opencode-go copilot github-copilot openai"
@@ -587,7 +588,7 @@ plugin_command_match() {
 plugin_info() {
   local f n t line h
   if [[ -z "$PLUGIN_FILES" ]]; then
-    printf 'No plugins. Put *.sh files in %sthe configured paths (see the README).\n' \
+    printf 'No plugins. Put *.sh files in %s/plugins (see the README).\n' \
       "$CONFIG_DIR"
     return 0
   fi
@@ -5116,8 +5117,9 @@ while true; do
   fi
   case "$input" in
     /exit|/quit) break ;;
-    /session)        list_sessions;     echo "Resume one with: /resume <id>" ;;
-    "/session all")  list_sessions all; echo "Resume one with: /resume <id>" ;;
+    # /sessions is the name before 0.6.4
+    /session|/sessions) list_sessions;     echo "Resume one with: /resume <id>" ;;
+    "/session all"|"/sessions all") list_sessions all; echo "Resume one with: /resume <id>" ;;
     "/session del"|"/session del "*)
             read -r arg rest <<<"${input#/session del}" || true
             if [[ -n "${rest:-}" || -z "${arg:-}" ]]; then

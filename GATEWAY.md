@@ -30,7 +30,8 @@ python3 gateway.py \
 
 Open a session URL such as <http://127.0.0.1:8080/?session=work> in a
 browser. Each distinct session ID has its own independent agent PTY and output
-buffer. When resuming a saved session, the gateway starts the agent in that
+buffer. An ID that is not a saved session starts a new one, and opening a session
+whose agent has exited starts it again. When resuming a saved session, the gateway starts the agent in that
 session's saved `cwd`, so relative file paths resolve correctly. Configure
 authentication first by
 adding `gateway.passcode` to `~/.config/agent.sh/config.json`:
@@ -77,6 +78,7 @@ Stop that process with `kill "$(cat gateway.pid)"`. Do not kill unrelated
 | `--bind ADDRESS` | `127.0.0.1` | Listen address; loopback only |
 | `--port PORT` | `8080` | TCP port |
 | `--agent-arg ARG` | none | Argument passed to the agent; repeatable |
+| `--allow-host NAME` | none | Extra accepted host name, for a reverse proxy; repeatable |
 | `--config PATH` | `~/.config/agent.sh/config.json` | Gateway configuration |
 
 Non-loopback bind addresses are intentionally rejected. The gateway reads the
@@ -87,13 +89,18 @@ example:
 {"gateway": {"passcode": "your-passcode"}}
 ```
 
-Without a configured passcode, authentication is disabled for compatibility;
-configure one before using the gateway. The browser presents a lock screen,
+The gateway does not start without a passcode, or when the file is not valid
+JSON. The browser presents a lock screen,
 and successful login receives an HttpOnly, SameSite=Strict session cookie. Keep
 the config file private (mode 600 is recommended); the passcode is never sent
 back to the browser. `/healthz` remains public for process monitoring, while
 the terminal, WebSocket, legacy events, input, and signal endpoints require
 a session.
+
+Requests are refused unless their `Host` is `localhost`, `127.0.0.1`, `::1` or a
+name given with `--allow-host`, and their `Origin`, if any, matches it. This
+keeps other web pages from reaching the gateway. A reverse proxy must pass the
+original `Host` header, port included, and its name must be allowed.
 
 ## Endpoints
 
@@ -105,7 +112,8 @@ a session.
 - `GET /sessions` returns the authenticated list of saved sessions. Each entry
   includes the full `id`, `cwd`, message count, and active state; the panel
   displays a short ID, path, and message count.
-- `GET /healthz` returns `{"alive": true}` while the gateway is running.
+- `GET /healthz` returns `{"alive": true}` while the gateway is running. It says
+  nothing about individual agents and never starts one.
 - `GET /ws` upgrades to the WebSocket terminal connection.
 - `GET /events` is a legacy, one-batch SSE debugging endpoint.
 - `POST /input` and `POST /signal` are legacy HTTP input endpoints.
@@ -122,7 +130,7 @@ messages have the form `{"type":"state","alive":true}`.
 
 ## Troubleshooting
 
-Check that the process is listening and the child is alive:
+Check that the process is listening:
 
 ```sh
 curl --max-time 5 http://127.0.0.1:8080/healthz
