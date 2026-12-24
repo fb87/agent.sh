@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
+import collections
 import hashlib
 import http.server
+import itertools
 import json
 import os
 import pty
@@ -168,35 +171,62 @@ checkSession();
 </script>'''
 
 class State:
+    """One agent process, its PTY, and the tail of its output."""
+
     def __init__(self, master: int, pid: int, limit: int = 2_000_000):
         self.master, self.pid, self.limit = master, pid, limit
-        self.lock = threading.RLock()
-        self.changed = threading.Condition(self.lock)
-        self.data = bytearray()
-        self.chunks = []
-        self.seq = 0
+        self.changed = threading.Condition()
+        # Writes to the PTY can block, so they must not hold the output lock.
+        self.io_lock = threading.Lock()
+        self.chunks = collections.deque()
+        self.size = 0
+        self.seq = 0  # number of chunks ever appended
         self.alive = True
-        self.exit_status = None
+        self.closed = False
 
     def append(self, chunk: bytes) -> None:
         with self.changed:
-            self.data.extend(chunk)
-            if len(self.data) > self.limit:
-                del self.data[:-self.limit]
             self.chunks.append(chunk)
-            while sum(map(len, self.chunks)) > self.limit:
-                self.chunks.pop(0)
+            self.size += len(chunk)
+            while self.size > self.limit and len(self.chunks) > 1:
+                self.size -= len(self.chunks.popleft())
             self.seq += 1
             self.changed.notify_all()
 
-    def snapshot(self, after: int):
-        with self.lock:
-            if after <= 0:
-                return self.seq, bytes(self.data), self.alive
-            # Sequence numbers identify chunks, not bytes. The browser normally
-            # receives the whole current buffer on its first connection; later
-            # reconnects get the tail. This is intentionally simple.
-            return self.seq, bytes(self.data), self.alive
+    def since(self, after: int, timeout: float):
+        """Output after chunk number `after`, waiting briefly for some.
+
+        A client that fell behind the bounded buffer gets what is left of it.
+        """
+        with self.changed:
+            if self.alive and self.seq == after:
+                self.changed.wait(timeout=timeout)
+            skip = max(0, after - (self.seq - len(self.chunks)))
+            data = b"".join(itertools.islice(self.chunks, skip, None))
+            return self.seq, data, self.alive
+
+    def write(self, data: bytes) -> None:
+        with self.io_lock:
+            if self.closed:
+                raise OSError("agent has exited")
+            while data:
+                data = data[os.write(self.master, data):]
+
+    def interrupt(self) -> None:
+        if self.alive:
+            try:
+                os.killpg(os.getpgid(self.pid), signal.SIGINT)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self.changed:
+            self.alive = False
+            self.changed.notify_all()
+        with self.io_lock:
+            if not self.closed:
+                self.closed = True
+                os.close(self.master)
 
 
 def reader(state: State) -> None:
@@ -209,9 +239,11 @@ def reader(state: State) -> None:
     except OSError:
         pass
     finally:
-        with state.changed:
-            state.alive = False
-            state.changed.notify_all()
+        state.close()
+        try:
+            os.waitpid(state.pid, 0)
+        except ChildProcessError:
+            pass
 
 
 def ws_frame(payload: bytes, opcode: int = 1) -> bytes:
@@ -260,6 +292,10 @@ def ws_read(sock):
     return opcode, bytes(value ^ mask[i % 4] for i, value in enumerate(data))
 
 
+class ConfigError(Exception):
+    pass
+
+
 class Auth:
     def __init__(self, path=None):
         config_path = path or os.environ.get(
@@ -268,25 +304,27 @@ class Auth:
                 "agent.sh", "config.json"
             )
         )
-        self.passcode = ""
+        # Fail closed: a config that cannot be used must not disable the lock.
         try:
             with open(config_path, encoding="utf-8") as config_file:
-                gateway = json.load(config_file).get("gateway", {})
-            value = gateway.get("passcode", "")
-            if isinstance(value, str):
-                self.passcode = value
-        except (OSError, ValueError, AttributeError):
-            pass
+                config = json.load(config_file)
+        except FileNotFoundError:
+            config = {}
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"cannot read {config_path}: {exc}") from exc
+        gateway = config.get("gateway") if isinstance(config, dict) else None
+        passcode = gateway.get("passcode") if isinstance(gateway, dict) else None
+        if not isinstance(passcode, str) or not passcode:
+            raise ConfigError(
+                f"set gateway.passcode to a non-empty string in {config_path}"
+            )
+        self.passcode = passcode.encode("utf-8", "surrogatepass")
         self.sessions = set()
         self.lock = threading.RLock()
 
-    @property
-    def enabled(self):
-        return bool(self.passcode)
-
     def check(self, code):
-        return self.enabled and isinstance(code, str) and hmac.compare_digest(
-            code, self.passcode
+        return isinstance(code, str) and hmac.compare_digest(
+            code.encode("utf-8", "surrogatepass"), self.passcode
         )
 
     def create(self):
@@ -313,8 +351,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     @property
     def state(self) -> State:
-        session_id = self.server.session_id(self)  # type: ignore[attr-defined]
-        return self.server.get_state(session_id)  # type: ignore[attr-defined]
+        return self.server.get_state(self.session_id)  # type: ignore[attr-defined]
 
     @property
     def auth(self) -> Auth:
@@ -326,7 +363,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return token and token.value if token else None
 
     def authenticated(self):
-        return not self.auth.enabled or self.auth.valid(self.session())
+        return self.auth.valid(self.session())
+
+    def reject(self, code, message):
+        # The request body, if any, is unread: do not reuse the connection.
+        self.close_connection = True
+        self.send_bytes(code, message)
+        return False
+
+    def accept_request(self):
+        """Refuse requests made by other sites, and invalid session IDs."""
+        host = self.headers.get("Host", "").lower()
+        allowed = self.server.allowed_hosts
+        # An unexpected Host means a foreign name was pointed at this address.
+        if hostname(host) not in allowed:
+            return self.reject(403, "host not allowed\n")
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            if urllib.parse.urlsplit(origin.lower()).netloc != host:
+                return self.reject(403, "origin not allowed\n")
+        try:
+            self.session_id = self.server.session_id(self)
+        except ValueError:
+            return self.reject(400, "invalid session\n")
+        return True
 
     def send_bytes(
         self, code, body, content_type="text/plain; charset=utf-8"
@@ -376,42 +436,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         sock = self.connection
         sock.settimeout(0.5)
-        with self.state.lock:
-            initial = bytes(self.state.data)
-            alive = self.state.alive
+        # Opening a session whose agent has exited starts it again.
+        state = self.server.get_state(self.session_id, restart=True)
+        # A character can be split across two reads of the PTY.
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+        def send(message):
+            sock.sendall(ws_frame(json.dumps(message).encode()))
+
         try:
-            if initial:
-                output = {
-                    'type': 'output',
-                    'data': initial.decode('utf-8', 'replace'),
-                }
-                sock.sendall(ws_frame(json.dumps(output).encode()))
-            state = {'type': 'state', 'alive': alive}
-            sock.sendall(ws_frame(json.dumps(state).encode()))
-            chunk_index = len(self.state.chunks)
+            seq, alive, first = 0, True, True
             while alive:
-                with self.state.changed:
-                    if (
-                        self.state.alive
-                        and len(self.state.chunks) == chunk_index
-                    ):
-                        self.state.changed.wait(timeout=0.1)
-                    # The bounded buffer may evict old chunks; in that case
-                    # resending the current tail is preferable to losing data.
-                    if chunk_index > len(self.state.chunks):
-                        chunk_index = 0
-                    pending = self.state.chunks[chunk_index:]
-                    chunk_index = len(self.state.chunks)
-                    alive = self.state.alive
-                for data in pending:
-                    output = {
-                        'type': 'output',
-                        'data': data.decode('utf-8', 'replace'),
-                    }
-                    sock.sendall(ws_frame(json.dumps(output).encode()))
+                seq, data, alive = state.since(seq, 0.1)
+                text = decoder.decode(data, final=not alive)
+                if text:
+                    send({'type': 'output', 'data': text})
+                if first or not alive:
+                    send({'type': 'state', 'alive': alive})
+                    first = False
                 if not alive:
-                    state = {'type': 'state', 'alive': False}
-                    sock.sendall(ws_frame(json.dumps(state).encode()))
                     break
                 # Do not block on a client frame while waiting for PTY output.
                 # Browsers may connect before the agent produces its prompt.
@@ -432,34 +475,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     try:
                         obj = json.loads(payload.decode('utf-8'))
                     except (ValueError, UnicodeDecodeError):
-                        error = {'type': 'error', 'error': 'invalid JSON'}
-                        sock.sendall(ws_frame(json.dumps(error).encode()))
+                        send({'type': 'error', 'error': 'invalid JSON'})
+                        continue
+                    if not isinstance(obj, dict):
                         continue
                     if (
                         obj.get('type') == 'input'
                         and isinstance(obj.get('data'), str)
                     ):
                         if len(obj['data'].encode()) <= 65536:
-                            with self.state.lock:
-                                os.write(
-                                    self.state.master, obj['data'].encode()
-                                )
+                            state.write(obj['data'].encode())
                     elif (
                         obj.get('type') == 'signal'
                         and obj.get('signal') == 'INT'
                     ):
-                        try:
-                            os.killpg(
-                                os.getpgid(self.state.pid), signal.SIGINT
-                            )
-                        except OSError:
-                            pass
+                        state.interrupt()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
             self.close_connection = True
 
     def do_GET(self):
+        if not self.accept_request():
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/auth":
             status = 200 if self.authenticated() else 401
@@ -475,8 +513,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # The page contains the login form; terminal data remains protected.
             return self.send_bytes(200, HTML, "text/html; charset=utf-8")
         if parsed.path == "/healthz":
-            body = json.dumps({"alive": self.state.alive}) + "\n"
-            return self.send_bytes(200, body, "application/json")
+            # Public, so it must not start an agent.
+            return self.send_bytes(200, '{"alive": true}\n', "application/json")
         if parsed.path != "/events":
             return self.send_bytes(404, "not found\n")
         if not self.authenticated():
@@ -497,19 +535,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         try:
-            with self.state.changed:
-                if self.state.alive and self.state.seq == after:
-                    self.state.changed.wait(timeout=25)
-                seq, data, alive = self.state.snapshot(after)
+            state = self.state
+            state.since(after, 25)
+            seq, data, alive = state.since(0, 0)  # always the whole buffer
             event = {"seq": seq, "data": data.decode("utf-8", "replace")}
             self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
-            state = json.dumps({"alive": alive}).encode()
-            self.wfile.write(b"event: state\ndata: " + state + b"\n\n")
+            status = json.dumps({"alive": alive}).encode()
+            self.wfile.write(b"event: state\ndata: " + status + b"\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
 
     def do_DELETE(self):
+        if not self.accept_request():
+            return
         if self.path == "/auth":
             self.auth.remove(self.session())
             self.send_response(204)
@@ -522,6 +561,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_bytes(404, "not found\n")
 
     def do_POST(self):
+        if not self.accept_request():
+            return
         path = urllib.parse.urlparse(self.path).path
         if path == "/auth":
             obj = self.read_json()
@@ -553,11 +594,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ):
                 message = "input must be a non-empty string up to 64 KiB\n"
                 return self.send_bytes(400, message)
-            if not self.state.alive:
+            state = self.state
+            if not state.alive:
                 return self.send_bytes(409, "agent has exited\n")
             try:
-                with self.state.lock:
-                    os.write(self.state.master, text.encode())
+                state.write(text.encode())
             except OSError:
                 return self.send_bytes(409, "agent is unavailable\n")
             return self.send_bytes(204, b"")
@@ -569,12 +610,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             if obj.get("signal") != "INT":
                 return self.send_bytes(400, 'only signal "INT" is supported\n')
-            try:
-                os.killpg(os.getpgid(self.state.pid), signal.SIGINT)
-            except OSError:
-                pass
+            self.state.interrupt()
             return self.send_bytes(204, b"")
         self.send_bytes(404, "not found\n")
+
+
+def hostname(netloc):
+    try:
+        return urllib.parse.urlsplit("//" + netloc).hostname
+    except ValueError:
+        return None
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -582,9 +627,13 @@ class Server(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, handler, args):
+        self.auth = Auth(args.config)
         super().__init__(address, handler)
         self.args = args
-        self.auth = Auth(args.config)
+        self.allowed_hosts = {
+            "localhost", "127.0.0.1", "::1",
+            *(name.lower() for name in args.allow_host),
+        }
         self.states = {}
         self.states_lock = threading.RLock()
 
@@ -608,18 +657,29 @@ class Server(http.server.ThreadingHTTPServer):
         )
 
     def session_info(self, session_id):
+        """The saved session with this ID, or the only one it abbreviates."""
+        partial = {}
         for path in self.session_files():
             try:
                 with path.open(encoding="utf-8") as session_file:
                     value = json.load(session_file)
-                if value.get("id") == session_id:
+                saved_id = value.get("id")
+                if saved_id == session_id:
                     return value
+                # The panel shows the first eight characters of an ID.
+                if (
+                    len(session_id) >= 8 and isinstance(saved_id, str)
+                    and saved_id.startswith(session_id)
+                ):
+                    partial.setdefault(saved_id, value)
             except (OSError, ValueError, AttributeError):
                 continue
-        return None
+        return next(iter(partial.values())) if len(partial) == 1 else None
 
     def saved_sessions(self):
         result = []
+        with self.states_lock:
+            states = dict(self.states)
         for path in self.session_files():
             try:
                 with path.open(encoding="utf-8") as session_file:
@@ -629,39 +689,44 @@ class Server(http.server.ThreadingHTTPServer):
                         "id": value["id"],
                         "cwd": value.get("cwd", ""),
                         "messages": len(value.get("messages", [])),
-                        "alive": value["id"] in self.states,
+                        "alive": value["id"] in states
+                        and states[value["id"]].alive,
                     })
             except (OSError, ValueError, AttributeError):
                 continue
         known = {item["id"] for item in result}
-        with self.states_lock:
-            for session_id, state in self.states.items():
-                if session_id not in known:
-                    result.append({
-                        "id": session_id, "cwd": str(self.args.cwd),
-                        "messages": 0, "alive": state.alive,
-                    })
+        for session_id, state in states.items():
+            if session_id not in known:
+                result.append({
+                    "id": session_id, "cwd": str(self.args.cwd),
+                    "messages": 0, "alive": state.alive,
+                })
         return result
 
-    def get_state(self, session_id):
+    def get_state(self, session_id, restart=False):
         with self.states_lock:
             state = self.states.get(session_id)
-            if state is not None:
+            if state is not None and (state.alive or not restart):
                 return state
+            session = self.session_info(session_id)
             pid, master = pty.fork()
             if pid == 0:
-                session = self.session_info(session_id) or {}
-                cwd = session.get("cwd") or self.args.cwd
                 try:
-                    os.chdir(cwd)
-                except OSError:
-                    os.chdir(self.args.cwd)
-                os.environ.setdefault("TERM", "xterm-256color")
-                command = [self.args.agent, *self.args.agent_arg]
-                if session_id != "default":
-                    command = [arg for arg in command if arg != "--new"]
-                    command += ["-r", session_id]
-                os.execv(self.args.agent, command)
+                    try:
+                        os.chdir((session or {}).get("cwd") or self.args.cwd)
+                    except OSError:
+                        os.chdir(self.args.cwd)
+                    os.environ.setdefault("TERM", "xterm-256color")
+                    command = [self.args.agent, *self.args.agent_arg]
+                    # Any other ID just names a new session in the gateway.
+                    if session is not None:
+                        command = [arg for arg in command if arg != "--new"]
+                        command += ["-r", session["id"]]
+                    os.execv(self.args.agent, command)
+                except BaseException as exc:
+                    os.write(2, f"cannot start the agent: {exc}\n".encode())
+                finally:
+                    os._exit(127)  # never run the server in the child
             state = State(master, pid)
             self.states[session_id] = state
             threading.Thread(
@@ -678,10 +743,7 @@ class Server(http.server.ThreadingHTTPServer):
             except OSError:
                 pass
         for state in states:
-            try:
-                os.close(state.master)
-            except OSError:
-                pass
+            state.close()
             try:
                 os.waitpid(state.pid, 0)
             except ChildProcessError:
@@ -706,12 +768,19 @@ def main():
         "--config", default=None,
         help="config.json containing gateway.passcode",
     )
+    parser.add_argument(
+        "--allow-host", action="append", default=[], metavar="NAME",
+        help="also accept this Host name, for a reverse proxy; repeatable",
+    )
     args = parser.parse_args()
     if args.bind not in ("127.0.0.1", "::1", "localhost"):
         parser.error(
             "refusing non-loopback bind; use a local reverse proxy explicitly"
         )
-    server = Server((args.bind, args.port), Handler, args)
+    try:
+        server = Server((args.bind, args.port), Handler, args)
+    except ConfigError as exc:
+        parser.error(str(exc))
     address = f"http://{args.bind}:{server.server_address[1]}"
     print(f"agent gateway listening on {address}", flush=True)
     try:

@@ -275,8 +275,8 @@ to *.md to override it". Rename an example to its `.md` name and edit it to
 override that prompt. A fresh session also prints the `/about` card so you can
 see what is in effect.
 
-Plugin files supplied through `AGENT_PLUGINS` are loaded as configured; the
-Copilot token is in `~/.config/agent.sh/auth.json`, sessions in
+Plugins live in `~/.config/agent.sh/plugins/*.sh`, the Copilot token in
+`~/.config/agent.sh/auth.json`, sessions in
 `~/.local/state/agent.sh/sessions/`.
 
 ---
@@ -432,7 +432,7 @@ Every variable below is read once at startup.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `XDG_CONFIG_HOME` | `~/.config` | base for the config directory |
-| `AGENT_CONFIG_DIR` | `$XDG_CONFIG_HOME/agent.sh` | config, prompts, `auth.json` |
+| `AGENT_CONFIG_DIR` | `$XDG_CONFIG_HOME/agent.sh` | config, prompts, plugins, `auth.json` |
 | `AGENT_CONFIG` | `$AGENT_CONFIG_DIR/config.json` | user config file |
 | `AGENT_SYSTEM_CONFIG` | `/etc/agent.sh/config.json` | system config file |
 | `AGENT_PLUGINS` | — | colon-separated plugin files/dirs; `none` loads none |
@@ -1006,7 +1006,7 @@ can add commands, tools, providers and hooks.
 
 ### Loading
 
-- the configured plugin files is always loaded, in name order.
+- `$CONFIG_DIR/plugins/*.sh` is loaded in name order.
 - `AGENT_PLUGINS` adds more: a colon-separated list of files or directories
   (a directory expands to its `*.sh`). `AGENT_PLUGINS=none` loads nothing.
   A missing path prints "AGENT_PLUGINS: X does not exist".
@@ -1081,7 +1081,7 @@ stdout is the reason shown to the model ("Not run: a plugin blocked this call:
 
 `/plugins` lists the loaded files, then `commands`, `tools`, `providers` and
 `hooks`. With nothing loaded: "No plugins. Put *.sh files in
-<config dir>the configured paths (see the README)."
+<config dir>/plugins (see the README)."
 
 ---
 
@@ -1182,7 +1182,8 @@ are refused with "In a temporary session: /tmp off first."
 | `/context compact <bytes\|default>` | set the compaction threshold |
 | `/compact` | summarize the history now |
 | `/tmp`, `/tmp on`, `/tmp off` | temporary-session state, fork, return |
-| `/sessions`, `/sessions all` | list sessions (this workspace or all) |
+| `/session`, `/session all` | list sessions (this workspace or all); `/sessions` works too |
+| `/session del ID` | delete a saved, inactive session by id or unique prefix |
 | `/resume`, `/resume <id\|prefix>` | list, or switch to a session |
 | `/reset` | start a new session; if this workspace has a saved one, it asks first and keeps it as a backup |
 | `/auto` | toggle running commands without confirmation |
@@ -1193,7 +1194,7 @@ are refused with "In a temporary session: /tmp off first."
 | `/NAME [text]` | a prompt command or plugin command |
 
 Exact spellings matter: `/model  set` (two spaces) falls through to the
-`/model *` usage line, `/sessions  all` is not `/sessions all`, and only the
+`/model *` usage line, `/session  all` is not `/session all`, and only the
 first word after `/tmp` / `/resume` is used (`/tmp on extra` is `/tmp on`).
 Anything not matching a listed command is either a plugin command, a prompt
 command, or a message to the model — so "/usr/bin is broken" is a message, not
@@ -1273,8 +1274,8 @@ backup is swapped in place: the current one is saved, the backup moved in via
 
 ### Listing
 
-`/sessions` and `-l` list at most 20, newest first, for this workspace, under
-"Saved sessions in ~/path:"; `/sessions all` and `-l all` list every
+`/session` and `-l` list at most 20, newest first, for this workspace, under
+"Saved sessions in ~/path:"; `/session all` and `-l all` list every
 workspace under "Saved sessions, all workspaces:". Each line is:
 
 ```
@@ -1286,7 +1287,7 @@ the first user message, `-` when there is none)
 
 The `*` marks the current session; a yellow `backup` tag marks one in the
 backup directory; `all` adds the working directory. Empty: "No saved sessions
-in <dir> (/sessions all lists every workspace)." or "No saved sessions."
+in <dir> (/session all lists every workspace)." or "No saved sessions."
 
 ### Restoring
 

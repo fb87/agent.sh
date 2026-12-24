@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- The gateway refuses requests whose `Host` or `Origin` is not its own; before,
+  any web page could drive an agent behind a gateway without a passcode. Behind
+  a reverse proxy, name the public host with `--allow-host`.
+- The gateway needs a passcode and does not start without one, nor with a
+  config file it cannot read. It used to run unlocked in both cases.
+- `/healthz` no longer starts an agent.
+
+### Changed
+
+- `/session` replaced `/sessions` in 0.6.4; the old name works again.
+
+### Fixed
+
+- Gateway output is no longer repeated, skipped or garbled once a session has
+  printed more than 2 MB, or when a character is split across two reads.
+- A gateway session ID that is not a saved session starts a new session instead
+  of failing, and opening a session whose agent has exited starts it again.
+- Passcodes with non-ASCII characters work.
+- `/plugins` and the documentation name the plugin directory again.
+
 ## [0.6.4] - 2026-12-17
 
 ### Added
