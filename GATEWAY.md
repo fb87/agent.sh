@@ -87,8 +87,13 @@ example:
 {"gateway": {"passcode": "your-passcode"}}
 ```
 
-Without a configured passcode, authentication is disabled for compatibility;
-configure one before using the gateway. The browser presents a lock screen,
+Without a configured passcode the gateway refuses to start: anything that
+reaches the port, a web page open in your browser included, could otherwise
+drive the agent. Requests must also name the gateway itself as their host
+(`127.0.0.1`, `localhost` or `::1`), which stops DNS rebinding; a browser
+request must come from one of the gateway's own pages (its `Origin`), and
+JSON bodies must be sent as `application/json`, so another site can neither
+post input nor open the WebSocket. The browser presents a lock screen,
 and successful login receives an HttpOnly, SameSite=Strict session cookie. Keep
 the config file private (mode 600 is recommended); the passcode is never sent
 back to the browser. `/healthz` remains public for process monitoring, while

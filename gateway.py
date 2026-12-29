@@ -262,7 +262,7 @@ def ws_read(sock):
 
 class Auth:
     def __init__(self, path=None):
-        config_path = path or os.environ.get(
+        self.path = config_path = path or os.environ.get(
             "AGENT_CONFIG", os.path.join(
                 os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
                 "agent.sh", "config.json"
@@ -304,6 +304,11 @@ class Auth:
             self.sessions.discard(token)
 
 
+# The names a request may use for this server. Any other Host is a page that
+# had its own name resolve to 127.0.0.1 (DNS rebinding) to read the terminal.
+LOOPBACK_NAMES = ("127.0.0.1", "localhost", "::1")
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "agent-gateway/0.2"
@@ -326,7 +331,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return token and token.value if token else None
 
     def authenticated(self):
-        return not self.auth.enabled or self.auth.valid(self.session())
+        return self.auth.enabled and self.auth.valid(self.session())
+
+    def same_origin(self):
+        """True if the request names this server and, when a browser sent it,
+        comes from one of this server's own pages. A website the user has
+        open must not reach the agent: a browser sends Origin with every
+        cross-site POST and WebSocket, and a rebound DNS name shows in Host.
+        """
+        host = self.headers.get("Host", "")
+        try:
+            name = urllib.parse.urlsplit("//" + host).hostname or ""
+        except ValueError:
+            return False
+        if name not in LOOPBACK_NAMES:
+            return False
+        origin = self.headers.get("Origin")
+        if origin is None:      # not a browser: curl, xh, a script
+            return True
+        return origin == "http://" + host
+
+    def refuse_foreign(self):
+        """Answers 403 and returns True if same_origin() fails."""
+        if self.same_origin():
+            return False
+        self.send_bytes(403, "forbidden: not from this gateway's page\n")
+        return True
 
     def send_bytes(
         self, code, body, content_type="text/plain; charset=utf-8"
@@ -341,6 +371,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_json(self):
+        # A web page can POST text/plain anywhere without asking first; it
+        # cannot send application/json to another site without a CORS
+        # preflight, which this server never grants.
+        ctype = self.headers.get("Content-Type", "")
+        if ctype.split(";", 1)[0].strip().lower() != "application/json":
+            self.send_bytes(415, "Content-Type must be application/json\n")
+            return None
         try:
             length = int(self.headers.get("Content-Length", "-1"))
         except ValueError:
@@ -377,8 +414,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         sock = self.connection
         sock.settimeout(0.5)
         with self.state.lock:
+            # Under the same lock as the snapshot: output that arrives while
+            # the first frames go out is sent after them, not lost.
             initial = bytes(self.state.data)
             alive = self.state.alive
+            chunk_index = len(self.state.chunks)
         try:
             if initial:
                 output = {
@@ -388,7 +428,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sock.sendall(ws_frame(json.dumps(output).encode()))
             state = {'type': 'state', 'alive': alive}
             sock.sendall(ws_frame(json.dumps(state).encode()))
-            chunk_index = len(self.state.chunks)
             while alive:
                 with self.state.changed:
                     if (
@@ -460,6 +499,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_GET(self):
+        if self.refuse_foreign():
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/auth":
             status = 200 if self.authenticated() else 401
@@ -510,6 +551,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
     def do_DELETE(self):
+        if self.refuse_foreign():
+            return
         if self.path == "/auth":
             self.auth.remove(self.session())
             self.send_response(204)
@@ -522,6 +565,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_bytes(404, "not found\n")
 
     def do_POST(self):
+        if self.refuse_foreign():
+            return
         path = urllib.parse.urlparse(self.path).path
         if path == "/auth":
             obj = self.read_json()
@@ -712,6 +757,13 @@ def main():
             "refusing non-loopback bind; use a local reverse proxy explicitly"
         )
     server = Server((args.bind, args.port), Handler, args)
+    if not server.auth.enabled:
+        server.server_close()
+        parser.error(
+            "no gateway.passcode in " + server.auth.path + ": without one,"
+            " any process or web page that reaches the port could drive the"
+            " agent; set one first (see GATEWAY.md)"
+        )
     address = f"http://{args.bind}:{server.server_address[1]}"
     print(f"agent gateway listening on {address}", flush=True)
     try:
