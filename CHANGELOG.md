@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- API keys from the environment can no longer be read by the commands the
+  model runs from `/proc/<pid>/environ` of the agent: agent.sh starts over
+  without them and reads them from a pipe; explorers get theirs the same way.
+- Sandboxed commands can no longer reach the user's unix sockets (session
+  bus, ssh-agent, tmux, Docker, the display): their variables are dropped and,
+  where user namespaces are allowed, their directories are hidden.
+- The sandbox no longer reads all of `~/.cargo` and `~/.local/share`, which
+  hold tokens and other tools' sign-ins; only their tool directories.
+- The browser gateway refuses to start without a passcode and refuses
+  requests from other sites (`Origin`), other host names (DNS rebinding) and
+  JSON bodies not sent as `application/json`.
+
 ## [0.6.4] - 2026-12-17
 
 ### Added
