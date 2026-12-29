@@ -248,7 +248,8 @@ Plan mode refuses all three.
 On Linux the commands and the file tools run in a Landlock sandbox: they may
 write only in the workspace, `$TMPDIR` and `~/.cache`, read the system and the
 tool directories, and cannot read the rest of your home directory — keys,
-config and sessions included. `SANDBOX=auto` (the default) uses it where it
+config and sessions included — nor reach your session bus, ssh-agent, tmux or
+Docker sockets. `SANDBOX=auto` (the default) uses it where it
 works, `on` refuses to run commands without it, `off` turns it off;
 `SANDBOX_NET=0` removes network access and `SANDBOX_READ`/`SANDBOX_WRITE` add
 paths. Its helper is a small C program compiled once with `cc`, `gcc` or
