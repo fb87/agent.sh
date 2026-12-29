@@ -148,9 +148,14 @@ explorers never ask questions or save sessions.
 
 ### Security posture
 
-- The key is read into a shell variable and then `unset` from the environment,
-  so commands the model runs do not inherit `AGENT_API_KEY` or
-  `OPENAI_API_KEY`. It goes to the HTTP client in a temporary file, not on the
+- A key that arrives in the environment would stay readable in
+  `/proc/<pid>/environ` of the agent for its whole life, `unset` or not, and
+  every command the model runs could read it there (the sandbox does not hide
+  `/proc`). So agent.sh starts over at once without the key variables in its
+  environment and takes the keys through a pipe on fd 3 instead; explorers get
+  their key from the parent the same way. Commands the model runs therefore
+  neither inherit `AGENT_API_KEY` or `OPENAI_API_KEY` nor find them in any
+  process's environment. The key goes to the HTTP client in a temporary file, not on the
   command line, so it does not show up in `ps`: `curl` reads a header file
   (`-H @file`) and `xh` a private session file (`--session-read-only`),
   removed after the request.
@@ -835,15 +840,32 @@ sandbox, and `bash`, `read`, `edit` and `write` all go through it:
   `SANDBOX_WRITE` adds;
 - **reads** are allowed of the system (`/usr`, `/bin`, `/nix`, `/etc`, `/opt`,
   `/run`, `/var`, `/proc`, `/sys`, …), the workspace and the tool directories
-  in the home directory (`.local/bin`, `.cargo`, `.rustup`, `go`, `.nvm`,
-  `.pyenv`, `.rbenv`, `.bun`, `.deno`, `.sdkman`, `.gitconfig`,
-  `.config/git`), plus what `SANDBOX_READ` adds — not the rest of `$HOME`;
+  in the home directory (`.local/bin`, `.local/lib`, the `uv`, `pipx`,
+  `mise`, `pnpm` and `fnm` directories in `.local/share`, `.cargo/bin`,
+  `.cargo/registry`, `.cargo/git`, `.cargo/config.toml`, `.rustup`, `go`,
+  `.nvm`, `.pyenv`, `.rbenv`, `.bun`, `.deno`, `.sdkman`, `.gitconfig`,
+  `.config/git`), plus what `SANDBOX_READ` adds — not the rest of `$HOME`,
+  so not `~/.cargo/credentials.toml` or the sign-ins other tools keep in
+  `~/.local/share`;
 - **network** is TCP connect and bind, unless `SANDBOX_NET=0`;
 - with Landlock 6 the command also cannot signal processes outside the
-  sandbox (the agent) or reach their abstract unix sockets.
+  sandbox (the agent) or reach their abstract unix sockets;
+- **the user's unix sockets** are kept away. Landlock does not govern
+  `connect()` on a socket that has a path, and the session bus alone would
+  let `systemd-run --user` run anything outside the sandbox; ssh-agent,
+  gpg-agent, tmux, screen, Docker, Podman and the display are as bad. So
+  commands run without `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`,
+  `SSH_AUTH_SOCK`, `TMUX`, `DOCKER_HOST`, `DISPLAY` and the like, and where
+  unprivileged user namespaces are allowed the helper also hides the places
+  the sockets live (`/run/user/$UID`, `/tmp/tmux-$UID`, `/tmp/ssh-*`,
+  `/tmp/.X11-unix`, `/run/docker.sock`, `~/.ssh`, `~/.gnupg`, …) under an
+  empty read-only directory, in a user and mount namespace of the command's
+  own. A place that holds the workspace is never hidden. In that namespace
+  files of other users show as owned by `nobody`; access is unchanged.
+  `/about` says whether the sockets are hidden.
 
 The helper is a small C program embedded in the script
-(`landlock-run [-r PATH]… [-w PATH]… [-n] -- COMMAND`). It is compiled once
+(`landlock-run [-r PATH]… [-w PATH]… [-h PATH]… [-n] -- COMMAND`). It is compiled once
 with `cc`, `gcc` or `clang` into `$(dirname SESSION_DIR)/bin/`, named after a
 checksum of its source, and reused; `landlock-run -V` prints the kernel's
 Landlock ABI. Without a compiler, or on a kernel without Landlock, the sandbox

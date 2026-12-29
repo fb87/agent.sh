@@ -88,6 +88,38 @@ try:
     raise AssertionError("invalid JSON accepted")
 except urllib.error.HTTPError as e:
     assert e.code == 400
+# A web page the user has open must not reach the agent: not with a
+# cross-site request (Origin), not through a rebound DNS name (Host), and not
+# with a form-style body that needs no CORS preflight.
+import http.client
+cookie=next(c for c in jar.cookiejar)
+def raw(method, path, body=b"", **headers):
+    c=http.client.HTTPConnection("127.0.0.1", int(port), timeout=3)
+    h={"Cookie": cookie.name+"="+cookie.value}
+    h.update({k.replace("_","-"): v for k, v in headers.items()})
+    c.request(method, path, body=body, headers=h)
+    r=c.getresponse(); r.read(); c.close()
+    return r.status
+body=json.dumps({"input":"x\n"}).encode()
+assert raw("POST", "/input?session=work", body,
+           Content_Type="application/json") == 204
+assert raw("POST", "/input?session=work", body,
+           Content_Type="application/json",
+           Origin="https://evil.example") == 403
+assert raw("POST", "/input?session=work", body,
+           Content_Type="text/plain") == 415
+assert raw("POST", "/input?session=work", body,
+           Content_Type="application/json",
+           Host="evil.example:"+port) == 403
+assert raw("GET", "/events?session=work&after=0",
+           Host="rebound.evil.example") == 403
+assert raw("GET", "/ws?session=work", Origin="https://evil.example",
+           Upgrade="websocket", Connection="Upgrade",
+           Sec_WebSocket_Key="dGVzdA==", Sec_WebSocket_Version="13") == 403
+assert raw("POST", "/input?session=work", body,
+           Content_Type="application/json",
+           Origin=f"http://127.0.0.1:{port}") == 204
+print("PASS: gateway refuses other origins and hosts")
 print("PASS: gateway HTTP PTY bridge")
 PY
 
@@ -102,9 +134,14 @@ cookie=[line.split(': ',1)[1].split(';',1)[0] for line in reply.splitlines() if 
 s=socket.create_connection(("127.0.0.1", port), timeout=3)
 key=base64.b64encode(b"gateway-test-key").decode()
 s.sendall(("GET /ws HTTP/1.1\r\nHost: localhost\r\nCookie: "+cookie+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "+key+"\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-assert b"101 Switching Protocols" in s.recv(4096)
+# The first frames can come in the same read as the handshake: keep them
+pending=b''
+while b"\r\n\r\n" not in pending: pending += s.recv(4096)
+head, pending = pending.split(b"\r\n\r\n", 1)
+assert b"101 Switching Protocols" in head
 def exact(n):
-    data=b''
+    global pending
+    data, pending = pending[:n], pending[n:]
     while len(data)<n: data += s.recv(n-len(data))
     return data
 def frame(data):
@@ -135,3 +172,15 @@ s.sendall(frame(json.dumps({'type':'signal','signal':'INT'})))
 s.close()
 print("PASS: gateway WebSocket PTY bridge")
 PY
+
+
+# Without a passcode the gateway does not start: anything that reaches the
+# port could drive the agent.
+echo '{}' >"$tmp/empty.json"
+if python3 "$root/gateway.py" --agent "$tmp/fake-agent" --cwd "$tmp" \
+     --config "$tmp/empty.json" --port 0 >"$tmp/nopass.out" 2>&1; then
+  echo "FAIL: the gateway started without a passcode" >&2; exit 1
+fi
+grep -q passcode "$tmp/nopass.out" ||
+  { echo "FAIL: no word on the missing passcode" >&2; exit 1; }
+echo "PASS: gateway needs a passcode"

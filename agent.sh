@@ -117,7 +117,8 @@
 # runs commands and the file tools in one. They may write only in the
 # workspace, $TMPDIR and ~/.cache, read the system and the usual tool
 # directories, and not see the rest of the home directory (keys, config,
-# sessions). SANDBOX=on refuses to run commands without it, SANDBOX=off turns
+# sessions), nor reach the user's unix sockets (session bus, ssh-agent, tmux,
+# docker). SANDBOX=on refuses to run commands without it, SANDBOX=off turns
 # it off; SANDBOX_NET=0 removes network access, SANDBOX_READ and SANDBOX_WRITE
 # add paths (colon-separated). Its helper is a small C program compiled once
 # with cc, gcc or clang; without a compiler the sandbox is unavailable and
@@ -130,6 +131,40 @@
 set -euo pipefail
 # Do not let allexport turn growing internal state into child environments.
 set +a
+# A key in the environment stays in /proc/<pid>/environ for as long as the
+# process lives, unset or not, and every command the model runs could read it
+# there (the sandbox does not hide /proc). So a run that is handed one starts
+# over at once without it, and the keys come through a pipe on fd 3 instead.
+# Explorers get the key from their parent the same way.
+KEY_VARS=(AGENT_API_KEY OPENCODE_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY
+          COPILOT_GITHUB_TOKEN BRAVE_API_KEY TAVILY_API_KEY)
+if [[ -z "${AGENT_KEYS_PIPE-}" ]]; then
+  KEY_UNSET=()
+  for KEY_VAR in "${KEY_VARS[@]}"; do
+    if [[ -n "${!KEY_VAR+x}" ]]; then KEY_UNSET+=(-u "$KEY_VAR"); fi
+  done
+  if (( ${#KEY_UNSET[@]} )); then
+    exec env "${KEY_UNSET[@]}" AGENT_KEYS_PIPE=1 "$BASH" \
+      "${BASH_SOURCE[0]}" "$@" 3< <(
+        for KEY_VAR in "${KEY_VARS[@]}"; do
+          if [[ -n "${!KEY_VAR+x}" ]]; then
+            printf '%s=%s\0' "$KEY_VAR" "${!KEY_VAR}"
+          fi
+        done)
+  fi
+else
+  unset AGENT_KEYS_PIPE
+  if { : <&3; } 2>/dev/null; then
+    while IFS= read -r -d '' KEY_VAR <&3; do
+      # only the names above, as plain (unexported) shell variables
+      if [[ " ${KEY_VARS[*]} " == *" ${KEY_VAR%%=*} "* ]]; then
+        printf -v "${KEY_VAR%%=*}" '%s' "${KEY_VAR#*=}"
+      fi
+    done
+    exec 3<&-
+  fi
+fi
+unset KEY_VAR KEY_UNSET
 # The names of the exported variables, one per line. compgen -e would be
 # shorter, but it is a loadable builtin of interactive bash: the non-interactive
 # bash that runs this file as a Nix package does not have it, and the calls
@@ -2221,29 +2256,45 @@ SANDBOX_BIN=""            # the helper, when the sandbox is in use
 SANDBOX_ABI=""
 SANDBOX_WHY=""            # why it is not in use
 SANDBOX_ARGS=()
+SANDBOX_HIDE=0            # 1 = the helper can hide paths (user namespaces)
+# Landlock does not govern connect() on a unix socket with a path, and these
+# point commands at the user's: the session bus (systemd-run --user would run
+# anything outside the sandbox), ssh-agent, tmux, screen, docker, the display.
+# Sandboxed commands run without them, and the sockets themselves are hidden
+# where the helper can do it (see sandbox_hidden).
+SANDBOX_UNSET=(-u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u SSH_AUTH_SOCK
+               -u SSH_AGENT_PID -u GPG_AGENT_INFO -u TMUX -u TMUX_PANE -u STY
+               -u DOCKER_HOST -u CONTAINER_HOST -u DISPLAY -u WAYLAND_DISPLAY
+               -u XAUTHORITY)
 # read, not $(cat ...): an old bash miscounts parentheses in a here-document
 # inside a command substitution
 IFS= read -r -d '' LANDLOCK_SRC <<'LANDLOCK_C' || true
 /* landlock-run: run a command under a Landlock sandbox (agent.sh).
  *
- *   landlock-run [-r PATH]... [-w PATH]... [-n] -- COMMAND [ARG]...
+ *   landlock-run [-r PATH]... [-w PATH]... [-h PATH]... [-n] -- COMMAND ...
  *   landlock-run -V        print the kernel's Landlock ABI (fails if none)
  *
  * -r PATH  may be read and executed (files and directories beneath it)
  * -w PATH  may be read, executed, written, created and removed beneath it
+ * -h PATH  is hidden: an empty directory, or /dev/null, is mounted over it
+ *          in a user and mount namespace of the command's own
  * -n       no TCP connect or bind at all (needs ABI 4, Linux 6.7)
  * Everything else on the file system is denied. Paths that do not exist are
  * skipped. With ABI 6 the command also cannot signal processes outside the
  * sandbox (the agent) or reach their abstract unix sockets.
+ * Landlock does not stop a connect() to a unix socket that has a path (the
+ * session bus, ssh-agent, tmux, docker): -h is how those are kept away.
  * No headers beyond libc: the Landlock structures are declared here.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -2281,6 +2332,57 @@ static void die(const char *what)
 {
     fprintf(stderr, "landlock-run: %s: %s\n", what, strerror(errno));
     exit(126);
+}
+
+/* Writes text to the file at path; 0 on success */
+static int put_text(const char *path, const char *text)
+{
+    size_t len = strlen(text);
+    int fd = open(path, O_WRONLY | O_CLOEXEC), ok;
+
+    if (fd < 0) return -1;
+    ok = write(fd, text, len) == (ssize_t)len;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+/* Hides every -h PATH: in a new user and mount namespace, a read-only empty
+ * tmpfs goes over a directory and /dev/null over anything else. This must
+ * come before Landlock, which forbids mounting (also the undoing of these
+ * mounts by the command). The user keeps its own ids in the namespace. */
+static void hide_paths(int argc, char **argv)
+{
+    char map[64];
+    unsigned uid = (unsigned)getuid(), gid = (unsigned)getgid();
+    int i, any = 0;
+
+    for (i = 1; i < argc && strcmp(argv[i], "--") != 0; i++)
+        if (strcmp(argv[i], "-h") == 0) any = 1;
+    if (!any) return;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) < 0) die("unshare");
+    if (put_text("/proc/self/setgroups", "deny") < 0) die("setgroups");
+    snprintf(map, sizeof map, "%u %u 1\n", uid, uid);
+    if (put_text("/proc/self/uid_map", map) < 0) die("uid_map");
+    snprintf(map, sizeof map, "%u %u 1\n", gid, gid);
+    if (put_text("/proc/self/gid_map", map) < 0) die("gid_map");
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0)
+        die("private mounts");
+    for (i = 1; i < argc && strcmp(argv[i], "--") != 0; i++) {
+        struct stat st;
+        const char *path;
+        int rc;
+
+        if (strcmp(argv[i], "-h") != 0 || i + 1 >= argc) continue;
+        path = argv[++i];
+        if (lstat(path, &st) < 0) continue;     /* not there: nothing to hide */
+        if (S_ISDIR(st.st_mode))
+            rc = mount("none", path, "tmpfs",
+                       MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                       "size=4k,mode=0555");
+        else
+            rc = mount("/dev/null", path, NULL, MS_BIND, NULL);
+        if (rc < 0) die(path);
+    }
 }
 
 int main(int argc, char **argv)
@@ -2322,6 +2424,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "landlock-run: -n needs Landlock ABI 4 (Linux 6.7)\n");
         return 126;
     }
+    hide_paths(argc, argv);
     rs = (int)syscall(SYS_landlock_create_ruleset, &attr, size, 0UL);
     if (rs < 0) die("create_ruleset");
 
@@ -2330,6 +2433,10 @@ int main(int argc, char **argv)
         struct stat st;
         uint64_t want;
         if (strcmp(argv[i], "-n") == 0) continue;
+        if (strcmp(argv[i], "-h") == 0) {        /* done by hide_paths */
+            i++;
+            continue;
+        }
         if ((strcmp(argv[i], "-r") && strcmp(argv[i], "-w")) || i + 1 >= argc) {
             fprintf(stderr, "landlock-run: bad argument %s\n", argv[i]);
             return 126;
@@ -2345,8 +2452,8 @@ int main(int argc, char **argv)
         close(pa.fd);
     }
     if (i >= argc - 1) {
-        fprintf(stderr, "usage: landlock-run [-r PATH]... [-w PATH]... [-n]"
-                        " -- COMMAND [ARG]...\n");
+        fprintf(stderr, "usage: landlock-run [-r PATH]... [-w PATH]..."
+                        " [-h PATH]... [-n] -- COMMAND [ARG]...\n");
         return 126;
     }
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) die("no_new_privs");
@@ -2416,7 +2523,42 @@ sandbox_setup() {
   fi
   [[ -n "$SANDBOX_BIN" ]] || return 0
   export AGENT_SANDBOX_BIN="$SANDBOX_BIN"
+  # Hiding needs unprivileged user namespaces, which some systems turn off
+  if "$SANDBOX_BIN" -h "${SANDBOX_BIN%/*}" -r / -- true >/dev/null 2>&1; then
+    SANDBOX_HIDE=1
+  fi
   sandbox_rules
+}
+
+# The places that hold the user's sockets, one per line, as far as they exist
+# and contain none of the paths commands work in (hiding /tmp would hide a
+# workspace in /tmp too).
+sandbox_hidden() {
+  local p w uid keep
+  local -a cand=() keep_out=("$WORKSPACE" "$START_DIR")
+  uid=$(id -u 2>/dev/null) || uid=""
+  if [[ -n "$uid" ]]; then
+    cand+=("/run/user/$uid" "/tmp/tmux-$uid" "/var/run/user/$uid")
+  fi
+  cand+=(/run/docker.sock /run/podman /run/screen /tmp/.X11-unix
+         /tmp/.ICE-unix /tmp/ssh-* "${HOME%/}/.gnupg" "${HOME%/}/.ssh")
+  if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then cand+=("$XDG_RUNTIME_DIR"); fi
+  if [[ "${SSH_AUTH_SOCK:-}" == /* ]]; then cand+=("${SSH_AUTH_SOCK%/*}"); fi
+  if [[ "${DBUS_SESSION_BUS_ADDRESS:-}" =~ unix:path=([^,\;]+) ]]; then
+    cand+=("${BASH_REMATCH[1]%/*}")
+  fi
+  while IFS= read -r p; do
+    [[ -n "$p" ]] && keep_out+=("$p")
+  done < <(tr ':' '\n' <<<"$SANDBOX_READ:$SANDBOX_WRITE")
+  for p in "${cand[@]}"; do
+    [[ "$p" == /* && "$p" != / && ( -e "$p" || -L "$p" ) ]] || continue
+    p=${p%/}
+    keep=0
+    for w in "${keep_out[@]}"; do
+      case "${w%/}/" in "$p"/*) keep=1; break ;; esac
+    done
+    (( keep )) || printf '%s\n' "$p"
+  done
 }
 
 # The paths a command may read and write. Not the home directory as a whole:
@@ -2429,8 +2571,13 @@ sandbox_rules() {
     SANDBOX_ARGS+=(-r "$p")
   done
   if [[ -n "$h" ]]; then
-    for p in .local/bin .local/lib .local/share .cargo .rustup go .nvm \
-             .pyenv .rbenv .bun .deno .sdkman .gitconfig .config/git; do
+    # Not all of ~/.local/share or ~/.cargo: other tools keep sign-ins and
+    # tokens there (~/.cargo/credentials.toml)
+    for p in .local/bin .local/lib .local/share/uv .local/share/pipx \
+             .local/share/mise .local/share/pnpm .local/share/fnm \
+             .cargo/bin .cargo/registry .cargo/git .cargo/config.toml \
+             .cargo/config .rustup go .nvm .pyenv .rbenv .bun .deno .sdkman \
+             .gitconfig .config/git; do
       SANDBOX_ARGS+=(-r "$h/$p")
     done
     SANDBOX_ARGS+=(-w "$h/.cache")
@@ -2444,6 +2591,11 @@ sandbox_rules() {
     [[ -n "$p" ]] && SANDBOX_ARGS+=(-w "$p")
   done < <(tr ':' '\n' <<<"$SANDBOX_WRITE")
   if [[ "$SANDBOX_NET" == 0 ]]; then SANDBOX_ARGS+=(-n); fi
+  if (( SANDBOX_HIDE )); then
+    while IFS= read -r p; do
+      SANDBOX_ARGS+=(-h "$p")
+    done < <(sandbox_hidden)
+  fi
 }
 
 # One line on what the sandbox allows, for /about (under the workspace path)
@@ -2452,6 +2604,8 @@ sandbox_summary() {
   printf 'landlock (ABI %s): writes only in the workspace and $TMPDIR' \
     "$SANDBOX_ABI"
   if [[ "$SANDBOX_NET" == 0 ]]; then printf ', no network'; fi
+  if (( SANDBOX_HIDE )); then printf ", the user's sockets hidden"
+  else printf ", the user's sockets not hidden (no user namespaces)"; fi
 }
 
 sandbox_setup
@@ -3979,6 +4133,7 @@ run_tool_body() {
   if [[ -n "$SANDBOX_BIN" ]]; then
     # its own scratch space: the agent's (keys included) stays out of reach
     mkdir -p "$TMP/sandbox" 2>/dev/null || true
+    run+=(env "${SANDBOX_UNSET[@]}")    # no way to the user's sockets
     run+=("$SANDBOX_BIN" "${SANDBOX_ARGS[@]}" -r "$TMP/cmd.sh"
           -w "$TMP/sandbox" --
           bash -c 'umask "$1"; export TMPDIR="$3"; bash "$2"' _
@@ -4690,8 +4845,11 @@ sub_start() {
   printf '\033[33m[explorer %s] %s\033[0m\n' "$n" "$line" >&2
   (
     umask "$ORIG_UMASK"
-    # The key and the settings of this run go by environment, not argv
-    export AGENT_SUB=1 AGENT_SUB_NAME="explorer $n" AGENT_API_KEY="$API_KEY"
+    # The settings of this run go by environment, not argv; the key goes
+    # through a pipe on fd 3, so it is not in the explorer's environment
+    # (nor in that of the timeout program that waits for it)
+    export AGENT_SUB=1 AGENT_SUB_NAME="explorer $n" AGENT_KEYS_PIPE=1
+    exec 3< <(printf 'AGENT_API_KEY=%s\0' "$API_KEY")
     export MODEL PROVIDER URL REASONING THINKING TEMPERATURE MAX_OUT TIMEOUT
     export CMD_TIMEOUT SUB_MAX_STEPS PROJECT_DOC AUTO_COMPACT COMPACT_AT
     export OUTSIDE WORKSPACE ALLOW_PATHS ASK_CMDS READ_LINES
